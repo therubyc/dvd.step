@@ -1,0 +1,34 @@
+[package]
+name = "dvd_step"
+version = "0.3.5"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Step-sequenced read-error effect with a spinning 1-bit disc"
+
+[workspace]
+members = ["xtask"]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "dvd_step_standalone"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[features]
+standalone = ["nih_plug/standalone"]
+# screenshots under Xvfb only
+shot = ["nih_plug_egui/no_srgb"]
+
+[dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", features = ["assert_process_allocs"] }
+nih_plug_egui = { path = "vendor/nih_plug_egui" }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,735 @@
+<title>dvd.step Prototype</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=VT323&family=Space+Grotesk:wght@400;500;600&display=swap">
+<style>
+:root{
+  color-scheme:dark;
+  --page:#08090a; --fg:#e9e7e1; --dim:#8d929b; --line:#25272c; --red:#ff5555; --blue:#0000aa;
+  --mono:"VT323","Courier New",monospace;
+  --sans:"Space Grotesk","Helvetica Neue",Arial,sans-serif;
+}
+body{background:var(--page);color:var(--fg);font-family:var(--sans);margin:0}
+.page{padding-block:24px 48px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));max-width:1072px;margin:0 auto}
+h1{font:600 15px var(--sans);letter-spacing:.12em;text-transform:uppercase;margin:0 0 6px}
+h1 span{color:var(--dim);font-weight:400;letter-spacing:.04em;text-transform:none}
+.lead{color:var(--dim);font-size:14px;margin:0 0 18px;max-width:72ch;line-height:1.5;text-wrap:pretty}
+.player{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;margin:0 0 16px}
+.player button{background:transparent;color:var(--fg);border:1px solid var(--line);font:500 13px var(--sans);padding:8px 13px;border-radius:5px;cursor:pointer;display:flex;align-items:center;gap:8px}
+.player button:hover{border-color:#3a3d44}
+.player button[aria-pressed=true]{background:var(--fg);color:#111;border-color:var(--fg)}
+.player button:focus-visible{outline:2px solid #55ffff;outline-offset:1px}
+.player .ic{font-family:var(--mono);font-size:17px;line-height:1}
+.time{font-family:var(--mono);font-size:19px;color:var(--fg);min-width:7ch}
+.prog{flex:1 1 200px;min-width:0;height:6px;background:var(--line);position:relative;border-radius:3px;overflow:hidden}
+.prog i{position:absolute;left:0;top:0;bottom:0;background:var(--red);width:0}
+.prog b{position:absolute;left:25%;top:0;bottom:0;width:1px;background:#55565c}
+.what{font-size:12px;color:var(--dim)}
+.win{width:100%;max-width:1040px}
+canvas#ui{display:block;width:100%;height:auto;image-rendering:pixelated;touch-action:pan-y;cursor:default;background:var(--blue)}
+.notes{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px 28px;margin-top:22px;font-size:13px;line-height:1.5;color:var(--dim)}
+.notes div{min-width:0}
+.notes b{display:block;color:var(--fg);font-weight:500;font-size:12px;letter-spacing:.1em;text-transform:uppercase;margin-bottom:4px}
+kbd{font-family:var(--mono);font-size:16px;color:var(--fg)}
+</style>
+
+<div class="page">
+  <h1>dvd.step <span>Prototype · 0.3.4</span></h1>
+  <p class="lead">The plugin window in the browser: same layout, devices, presets and displays as the VST3. Pick any of the 40 presets in the window and press play to hear the demo rendered by the plugin. Bars 1 and 2 are dry, the device starts in bar 3.</p>
+  <div class="player">
+    <button type="button" id="play" aria-pressed="false"><span class="ic">▶</span><span>Play preset demo</span></button>
+    <button type="button" id="dry" aria-pressed="false"><span class="ic">A/B</span><span>Dry</span></button>
+    <span class="time" id="time">--</span>
+    <div class="prog"><b></b><i id="prog"></i></div>
+    <span class="what" id="what">stopped</span>
+  </div>
+  <div class="win"><canvas id="ui" width="1040" height="682" aria-label="dvd.step plugin window"></canvas></div>
+  <div class="notes">
+    <div><b>Steps</b>Click an empty step to set it with the lane variant, drag to paint. Click a set step to open it below with its condition and locks. Right click clears, the wheel changes the variant.</div>
+    <div><b>Displays</b>Every knob is a small display. Drag (right or up) or use the wheel, double click resets. <kbd>◫</kbd> switches dither, plot and phosphor. <kbd>⚄</kbd> next to Motion rolls the loop length per trigger.</div>
+    <div><b>Sound</b>The demos are rendered by the plugin at 120 BPM, one per preset. Edits you make here show on screen but you only hear them in the plugin itself. Random steps are rolled by this page, so they can differ from the demo.</div>
+  </div>
+</div>
+
+<script>
+"use strict";
+// =============================================================== data (port of pattern.rs)
+const MAX_LANES=3, MAX_STEPS=32, NK=6, NV=4, VAR_RND=4, NO_LOCK=-1;
+const CYCLES=["1","2","3","4","6","8"], CYCLE_N=[1,2,3,4,6,8];
+const BLOCKS=["1/8","1/16","1/32","1/64","1/128"], BLOCK_BEATS=[.5,.25,.125,.0625,.03125];
+const SYNCS=["free","1/32","1/16","1/8","1/4"], SYNC_BEATS=[0,.125,.25,.5,1];
+const TRACKS=["1","2","3","5","8","13"], TRACK_N=[1,2,3,5,8,13];
+const PCT={t:"pct"}, BI={t:"bi"}, RATEU={t:"rate"}, BITS={t:"bits"};
+const pk=l=>({t:"pick",l});
+const K=(name,def,unit,wear,tip)=>({name,def,unit,wear,tip});
+const DEVS=[
+ {name:"skip",glyph:"↻",model:"CD player skips · the laser loses the track",
+  tip:"skip: the laser loses the track and jumps back one revolution, with the player's short mute.",
+  vars:["skip","jump","lock","stuck"],
+  vtips:["skip: the laser keeps jumping back one revolution. The classic CD skip.","jump: the laser seeks, jumps several tracks back and plays on from there.","lock: stuck on a few CD frames (13 ms each). Turns into a buzz that keeps getting tighter.","stuck: stuck on the revolution before the trigger, every round a worse copy."],
+  knobs:[K("Radius",.5,PCT,0,"Radius: where the laser sits on the disc. Inside, one revolution is short (120 ms), outside long (290 ms). The jump is one revolution, off the grid, like a real CD."),
+   K("Sync",.1,pk(SYNCS),0,"Sync: free = a real revolution. Otherwise the jump length snaps to the grid."),
+   K("Gap",.35,PCT,.3,"Gap: the player mutes briefly while it finds the track, 0 to 20 ms. That is the typical stutter."),
+   K("Copy",.2,PCT,.6,"Copy: every round is a worse copy (fewer bits, darker)."),
+   K("Tracks",.3,pk(TRACKS),.3,"Tracks: how many revolutions jump goes back."),
+   K("Drift",.3,PCT,.5,"Drift: the laser never lands in quite the same place. Length and start of every round wander.")]},
+ {name:"scratch",glyph:"◀",model:"Turntable · DJ CD player jog wheel",
+  tip:"scratch: a hand on the disc. Back and forth, with crossfader and a digital jog wheel.",
+  vars:["baby","chirp","transform","tear"],
+  vtips:["baby: simply back and forth.","chirp: the crossfader closes on the way back.","transform: the crossfader chops in time.","tear: the way back in two jerks, restless."],
+  knobs:[K("Depth",.5,PCT,.2,"Depth: how far the hand pulls the disc back."),
+   K("Cycles",.2,pk(CYCLES),.3,"Cycles: back-and-forth movements per trigger."),
+   K("Curve",.5,PCT,0,"Curve: shape of the hand movement, straight or round like a real arm."),
+   K("Cut",.5,PCT,.2,"Cut: the crossfader. Cuts parts of the movement away (chirp, transformer)."),
+   K("Frames",.25,PCT,.5,"Frames: DJ CD player jog wheel. The position jumps in CD frames instead of gliding."),
+   K("Tone",.5,PCT,0,"Tone: slow movements sound duller, like a pickup.")]},
+ {name:"spin",glyph:"◎",model:"Drive slows down · portable CD player, battery dying",
+  tip:"spin: the drive loses speed, digitally: in steps, with the buffer running dry.",
+  vars:["stop","start","brake","wobble"],
+  vtips:["stop: the disc brakes to a standstill.","start: the disc spins up from standstill.","brake: brakes and spins up again.","wobble: the motor can't find its speed."],
+  knobs:[K("Time",.6,PCT,.2,"Time: how much of the trigger the movement takes."),
+   K("Curve",.5,PCT,0,"Curve: brake early or late."),
+   K("Steps",.4,PCT,.4,"Steps: the speed drops in steps instead of gliding. That is the digital part."),
+   K("Stutter",.3,PCT,.5,"Stutter: the buffer runs dry and CD frames repeat, more the slower it gets."),
+   K("Crush",.3,PCT,.5,"Crush: fewer bits the slower the disc spins."),
+   K("Floor",0,PCT,0,"Floor: lowest speed. 0 = standstill, middle = one octave down.")]},
+ {name:"crush",glyph:"▦",model:"12-bit sampler · sample rate reduction · bit errors",continuous:true,
+  tip:"crush: converters from the 80s. Sample rate, bits, bit errors.",
+  vars:["12-bit","decim","broken","1-bit"],
+  vtips:["12-bit: 12 bit, dark filter, no anti-aliasing.","decim: smooth sample rate reduction, airy.","broken: bit errors and C2 bursts.","1-bit: one bit, with noise shaping. Fuzz."],
+  knobs:[K("Rate",.45,RATEU,.3,"Rate: sample rate, 44.1 kHz down to 2 kHz. No anti-aliasing."),
+   K("Bits",.35,BITS,.3,"Bits: bit depth, 16 down to 1."),
+   K("Tone",.55,PCT,-.1,"Tone: output filter. Left is dark like an old 12-bit sampler, right is open."),
+   K("Drive",.3,PCT,.2,"Drive: saturation before the converter."),
+   K("Glitch",.1,PCT,.5,"Glitch: bit errors and C2 bursts, like a scratched CD."),
+   K("Sweep",.5,BI,0,"Sweep: the rate moves up or down over each trigger. Middle = fixed.")]},
+ {name:"error",glyph:"⚠",model:"Error correction · concealment",
+  tip:"error: the disc can't read and hides it: hold, seek, jump, interpolate.",
+  vars:["hold","seek","jump","smear"],
+  vtips:["hold: the last good block is held and gets darker.","seek: gone, then the disc spins up again.","jump: reads on from another place in the bar.","smear: interpolation, dull and smeared."],
+  knobs:[K("Length",.6,PCT,.3,"Length: how long the error lasts before the disc reads again."),
+   K("Block",.4,pk(BLOCKS),.2,"Block: size of the block that is held or searched."),
+   K("Dark",.4,PCT,.3,"Dark: how dull the concealed part sounds."),
+   K("Bursts",.2,PCT,.5,"Bursts: small ticks and dropouts during the error."),
+   K("Rejoin",.4,PCT,0,"Rejoin: how the music comes back. Left is hard, right spins up."),
+   K("Range",.5,PCT,.3,"Range: how far jump may land within the bar.")]},
+];
+const SKIP=0,SCRATCH=1,SPIN=2,CRUSH=3,ERROR=4;
+const pick=(l,v)=>Math.min(Math.trunc(Math.min(Math.max(v,0),1)*l.length),l.length-1);
+const crushRate=v=>44100*Math.pow(2000/44100,Math.min(Math.max(v,0),1));
+const crushBits=v=>16-Math.min(Math.max(v,0),1)*15;
+function knobLabel(k,v){switch(k.unit.t){
+  case"pct":return Math.round(v*100)+" %";
+  case"pick":return k.unit.l[pick(k.unit.l,v)];
+  case"bi":{const x=Math.round((v-.5)*200);return (x>0?"+":x<0?"−":"+")+Math.abs(x)+" %";}
+  case"rate":return (crushRate(v)/1000).toFixed(1).replace(".",".")+" kHz";
+  case"bits":return crushBits(v).toFixed(1)+" bit";}}
+function snap(k,v){return k.unit.t==="pick"?(pick(k.unit.l,v)+.5)/k.unit.l.length:v}
+
+const MOTIONS=[{name:"off",tip:"Motion off: the device sounds on its own."},{name:"repeat",tip:"repeat: the device's output is looped, with soft edges."},{name:"roll",tip:"roll: short loops that swell or fade, random per trigger."},{name:"stretch",tip:"stretch: tiny grains crawling slowly forward. Freeze and stretch."}];
+const MOTION_RATES=["1/4","1/8","1/8t","1/16","1/16t","1/32","1/64"], MOTION_BEATS=[1,.5,1/3,.25,1/6,.125,.0625];
+const CONDS=[
+ {label:"always",short:"",tip:"always: the step fires every time."},
+ {label:"fill",short:"f",tip:"fill: only in the cycle that is a fill (see Fill: every x)."},
+ {label:"!fill",short:"¬",tip:"!fill: in every cycle except the fill."},
+ {label:"1:2",short:"½",tip:"1:2: every second cycle of the lane."},
+ {label:"1:4",short:"¼",tip:"1:4: every fourth cycle of the lane."},
+ {label:"75%",short:"%",tip:"75 %: fires with this probability."},
+ {label:"50%",short:"%",tip:"50 %: fires with this probability."},
+ {label:"25%",short:"%",tip:"25 %: fires with this probability."}];
+const RATES=[["1/4",1],["1/8",.5],["1/8.",.75],["1/8t",1/3],["1/16",.25],["1/16.",.375],["1/16t",1/6],["1/20",.2],["1/28",1/7],["1/32",.125]];
+const SPANS=[1,2,4,8,16], FILL_EVERY=[1,2,4,8,16], FILL_LEN=[1,2,4,8,16];
+const LANE_NAMES=["A","B","C"];
+
+const emptyStep=()=>({on:false,var:0,cond:0,lock:[-1,-1,-1,-1,-1,-1]});
+function S(v,c=0,locks=[]){const s={on:true,var:v,cond:c,lock:[-1,-1,-1,-1,-1,-1]};for(const[i,x]of locks)s.lock[i]=x;return s}
+function newLane(d){return{device:d,mode:DEVS[d].continuous?"whole":"steps",len:16,rate:4,steps:Array.from({length:MAX_STEPS},emptyStep),
+  knobs:DEVS[d].knobs.map(k=>k.def),var:0,span:d===SKIP?2:0,vary:.3,mix:1,motion:0,motion_rate:3,motion_amt:.3,motion_dice:0,
+  fill_on:false,fill_every:1,fill_len:2,fill_amt:.5,on:true}}
+function setDevice(l,d){if(d!==l.device){l.device=d;l.knobs=DEVS[d].knobs.map(k=>k.def);for(const s of l.steps)s.lock=[-1,-1,-1,-1,-1,-1]}}
+const hasLock=s=>s.lock.some(v=>v>=0);
+const knobOf=(l,s,i)=>s.lock[i]>=0?s.lock[i]:l.knobs[i];
+function L(d,f){const l=newLane(d);f&&f(l);return l}
+function steps(l,list){for(const[i,s]of list)l.steps[i]=s}
+const PRESET_DATA=[{"name":"Init","cat":"","wear":0.0,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Portable Skip","cat":"Single · Effect","wear":0.0,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[[6,0,7,[0.8,-1.0,-1.0,-1.0,-1.0,-1.0]],[12,0,2,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[13,2,1,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Scratch Hook","cat":"Single · Effect","wear":0.0,"lanes":[{"d":1,"m":"steps","len":16,"rate":4,"st":[[4,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[12,1,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,2,1,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[15,3,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.2,0.5,0.5,0.25,0.5],"var":0,"span":1,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Battery Low","cat":"Single · Effect","wear":0.1,"lanes":[{"d":2,"m":"steps","len":32,"rate":4,"st":[[12,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[28,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.6,0.5,0.4,0.3,0.3,0.0],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Lock Groove","cat":"Single · Effect","wear":0.0,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[[4,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[12,2,2,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[13,2,1,[-1.0,-1.0,-1.0,-1.0,-1.0,0.7]]],"k":[0.5,0.1,0.35,0.4,0.3,0.3],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Stuck Again","cat":"Single · Effect","wear":0.0,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[[13,3,3,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.3,0.1,0.35,0.5,0.3,0.3],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Hold Last Block","cat":"Single · Effect","wear":0.0,"lanes":[{"d":4,"m":"steps","len":16,"rate":4,"st":[[8,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,0,6,[-1.0,0.7,-1.0,-1.0,-1.0,-1.0]]],"k":[0.6,0.4,0.6,0.2,0.4,0.5],"var":0,"span":1,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Seek and Rejoin","cat":"Single · Effect","wear":0.0,"lanes":[{"d":4,"m":"steps","len":16,"rate":4,"st":[[12,1,0,[-1.0,-1.0,-1.0,-1.0,0.85,-1.0]]],"k":[0.5,0.4,0.4,0.5,0.4,0.5],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Brake Drop","cat":"Single · Effect","wear":0.0,"lanes":[{"d":2,"m":"steps","len":16,"rate":4,"st":[[12,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.6,0.5,0.6,0.5,0.3,0.0],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Chirp Bar","cat":"Single · Effect","wear":0.0,"lanes":[{"d":1,"m":"steps","len":16,"rate":4,"st":[[6,2,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,1,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[15,1,1,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.5,0.5,0.6,0.25,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"12-Bit Grit","cat":"Single · Effect","wear":0.0,"lanes":[{"d":3,"m":"whole","len":16,"rate":4,"st":[],"k":[0.5,0.38,0.4,0.45,0.1,0.5],"var":0,"span":0,"vary":0.3,"mix":0.75,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Broken Wire","cat":"Single · Effect","wear":0.0,"lanes":[{"d":3,"m":"steps","len":16,"rate":4,"st":[[2,2,5,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[6,2,5,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[10,2,5,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,2,5,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[18,2,5,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[22,2,5,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[26,2,5,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[30,2,5,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.45,0.5,0.55,0.3,0.55,0.5],"var":2,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Roll Machine","cat":"Single · Effect","wear":0.0,"lanes":[{"d":3,"m":"steps","len":16,"rate":4,"st":[[8,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[12,1,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,3,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.45,0.35,0.55,0.3,0.1,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":2,"mr":5,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Frozen Disc","cat":"Single · Effect","wear":0.0,"lanes":[{"d":1,"m":"steps","len":32,"rate":4,"st":[[8,0,0,[0.15,-1.0,-1.0,-1.0,-1.0,-1.0]],[24,3,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.2,0.5,0.5,0.25,0.5],"var":0,"span":3,"vary":0.3,"mix":1.0,"mo":3,"mr":3,"ma":0.2,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Fill Every 4","cat":"Single · Rhythm","wear":0.0,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":2,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":true,"fe":2,"fl":3,"fa":0.7,"on":true}]},{"name":"Fill Every 8 Wild","cat":"Single · Rhythm","wear":0.1,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":4,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":true,"fe":3,"fl":3,"fa":0.95,"on":true}]},{"name":"Five Against Four","cat":"Single · Rhythm","wear":0.0,"lanes":[{"d":0,"m":"steps","len":5,"rate":4,"st":[[0,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.2,0.2,0.3,0.3],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Quintuplet Roll","cat":"Single · Rhythm","wear":0.0,"lanes":[{"d":3,"m":"steps","len":10,"rate":7,"st":[[0,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[3,1,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[7,3,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.45,0.35,0.55,0.3,0.1,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":2,"mr":6,"ma":0.5,"md":0.3,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Triplet Scratch","cat":"Single · Rhythm","wear":0.0,"lanes":[{"d":1,"m":"steps","len":12,"rate":6,"st":[[0,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[5,1,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[9,2,5,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.2,0.5,0.5,0.25,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Probability Skip","cat":"Single · Rhythm","wear":0.0,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[[1,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[3,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[5,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[7,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[9,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[11,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[13,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[15,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[17,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[19,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[21,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[23,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[25,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[27,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[29,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[31,4,7,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.6],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Last Beat Repeat","cat":"Single · Rhythm","wear":0.0,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[[12,0,2,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,1,1,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":1,"mr":3,"ma":0.3,"md":0.5,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Dotted Error","cat":"Single · Rhythm","wear":0.0,"lanes":[{"d":4,"m":"steps","len":8,"rate":2,"st":[[2,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[5,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[7,1,3,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.6,0.4,0.4,0.2,0.4,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Three Against Four","cat":"Multi · Poly","wear":0.0,"lanes":[{"d":0,"m":"steps","len":12,"rate":4,"st":[[0,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[6,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":1,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":4,"m":"steps","len":16,"rate":4,"st":[[12,0,3,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[15,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.6,0.4,0.4,0.2,0.4,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Odd Chain","cat":"Multi · Poly","wear":0.0,"lanes":[{"d":1,"m":"steps","len":7,"rate":4,"st":[[0,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[4,1,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.2,0.5,0.5,0.25,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":3,"m":"steps","len":9,"rate":4,"st":[[3,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[6,3,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.45,0.35,0.55,0.3,0.1,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":0,"m":"steps","len":16,"rate":4,"st":[[14,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":1,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Quint vs Sept","cat":"Multi · Poly","wear":0.0,"lanes":[{"d":3,"m":"steps","len":5,"rate":7,"st":[[0,1,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.45,0.35,0.55,0.3,0.1,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":0,"m":"steps","len":7,"rate":8,"st":[[3,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Bad Sector","cat":"Multi · Poly","wear":0.15,"lanes":[{"d":4,"m":"steps","len":16,"rate":4,"st":[[3,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[10,1,3,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[13,4,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.6,0.4,0.4,0.2,0.4,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":3,"m":"steps","len":12,"rate":4,"st":[[2,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[9,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[11,1,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.45,0.35,0.55,0.3,0.1,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Drift Lanes","cat":"Multi · Poly","wear":0.0,"lanes":[{"d":2,"m":"whole","len":11,"rate":1,"st":[],"k":[0.6,0.5,0.4,0.3,0.3,0.0],"var":3,"span":0,"vary":0.3,"mix":0.6,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":0,"m":"steps","len":13,"rate":4,"st":[[0,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[7,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":1,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"12-Bit Dust","cat":"Multi · Effect","wear":0.0,"lanes":[{"d":3,"m":"whole","len":8,"rate":1,"st":[[3,2,0,[-1.0,-1.0,-1.0,-1.0,0.4,-1.0]],[7,1,0,[-1.0,-1.0,-1.0,-1.0,-1.0,0.1]]],"k":[0.55,0.3,0.55,0.3,0.1,0.5],"var":0,"span":0,"vary":0.3,"mix":0.8,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":0,"m":"steps","len":16,"rate":4,"st":[[6,0,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Full Wreck","cat":"Multi · Effect","wear":0.35,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[[4,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[11,3,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":2,"m":"steps","len":12,"rate":4,"st":[[6,3,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[12,0,1,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.6,0.5,0.4,0.3,0.3,0.0],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":4,"m":"steps","len":16,"rate":4,"st":[],"k":[0.6,0.4,0.4,0.2,0.4,0.5],"var":4,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":true,"fe":2,"fl":1,"fa":0.5,"on":true}]},{"name":"Scratch into Crush","cat":"Multi · Effect","wear":0.0,"lanes":[{"d":1,"m":"steps","len":16,"rate":4,"st":[[4,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[12,2,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.2,0.5,0.5,0.25,0.5],"var":0,"span":1,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":3,"m":"whole","len":16,"rate":4,"st":[],"k":[0.6,0.35,0.55,0.3,0.1,0.5],"var":1,"span":0,"vary":0.3,"mix":0.6,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Skip then Error","cat":"Multi · Effect","wear":0.0,"lanes":[{"d":0,"m":"steps","len":16,"rate":4,"st":[[6,0,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":0,"span":2,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":4,"m":"steps","len":16,"rate":4,"st":[],"k":[0.6,0.4,0.4,0.2,0.4,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":true,"fe":1,"fl":1,"fa":0.6,"on":true}]},{"name":"Dying Portable","cat":"Multi · Effect","wear":0.2,"lanes":[{"d":2,"m":"steps","len":16,"rate":4,"st":[[8,0,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.6,0.5,0.7,0.3,0.3,0.0],"var":0,"span":3,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":3,"m":"whole","len":16,"rate":4,"st":[],"k":[0.4,0.55,0.55,0.3,0.1,0.5],"var":0,"span":0,"vary":0.3,"mix":0.5,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":4,"m":"steps","len":16,"rate":4,"st":[[15,3,0,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.6,0.4,0.4,0.2,0.4,0.5],"var":0,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Lock Buzz","cat":"Generate","wear":0.0,"lanes":[{"d":0,"m":"whole","len":16,"rate":4,"st":[],"k":[0.5,0.1,0.35,0.3,0.3,0.1],"var":2,"span":4,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Frame Choir","cat":"Generate","wear":0.0,"lanes":[{"d":0,"m":"whole","len":16,"rate":4,"st":[],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":2,"span":3,"vary":0.3,"mix":1.0,"mo":3,"mr":6,"ma":0.2,"md":0.4,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Glass Shards","cat":"Generate","wear":0.1,"lanes":[{"d":3,"m":"whole","len":16,"rate":4,"st":[],"k":[0.8,0.35,0.55,0.3,0.7,0.5],"var":3,"span":0,"vary":0.3,"mix":1.0,"mo":2,"mr":6,"ma":0.6,"md":0.8,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Endless Brake","cat":"Generate","wear":0.0,"lanes":[{"d":2,"m":"whole","len":16,"rate":4,"st":[],"k":[0.6,0.5,0.8,0.8,0.3,0.0],"var":3,"span":3,"vary":0.3,"mix":1.0,"mo":3,"mr":5,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Grain Cloud","cat":"Generate","wear":0.0,"lanes":[{"d":4,"m":"whole","len":16,"rate":4,"st":[],"k":[1.0,0.4,0.4,1.0,0.4,0.5],"var":1,"span":2,"vary":0.3,"mix":1.0,"mo":3,"mr":4,"ma":0.4,"md":0.7,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Scratch Loops","cat":"Generate","wear":0.0,"lanes":[{"d":1,"m":"whole","len":16,"rate":4,"st":[],"k":[0.5,0.95,0.5,0.5,0.8,0.5],"var":3,"span":0,"vary":0.3,"mix":1.0,"mo":1,"mr":4,"ma":0.2,"md":0.6,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Dice Repeats","cat":"Generate","wear":0.0,"lanes":[{"d":4,"m":"whole","len":16,"rate":4,"st":[],"k":[1.0,0.4,0.4,0.2,0.4,0.8],"var":2,"span":0,"vary":0.3,"mix":1.0,"mo":1,"mr":3,"ma":0.25,"md":0.8,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]},{"name":"Bit Rain","cat":"Generate","wear":0.0,"lanes":[{"d":3,"m":"whole","len":16,"rate":4,"st":[],"k":[0.45,0.7,0.55,0.3,0.9,0.5],"var":2,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true},{"d":0,"m":"steps","len":16,"rate":4,"st":[[0,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[1,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[2,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[3,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[4,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[5,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[6,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[7,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[8,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[9,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[10,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[11,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[12,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[13,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[14,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[15,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[16,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[17,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[18,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[19,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[20,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[21,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[22,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[23,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[24,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[25,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[26,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[27,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[28,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[29,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[30,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]],[31,2,6,[-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]]],"k":[0.5,0.1,0.35,0.2,0.3,0.3],"var":2,"span":0,"vary":0.3,"mix":1.0,"mo":0,"mr":3,"ma":0.3,"md":0.0,"fo":false,"fe":1,"fl":2,"fa":0.5,"on":true}]}];
+
+function laneFrom(o){const l=newLane(o.d);l.mode=o.m;l.len=o.len;l.rate=o.rate;
+  for(const[i,v,c,lk]of o.st)l.steps[i]={on:true,var:v,cond:c,lock:lk.slice()};
+  l.knobs=o.k.slice();l.var=o.var;l.span=o.span;l.vary=o.vary;l.mix=o.mix;l.motion=o.mo;l.motion_rate=o.mr;l.motion_amt=o.ma;l.motion_dice=o.md;
+  l.fill_on=o.fo;l.fill_every=o.fe;l.fill_len=o.fl;l.fill_amt=o.fa;l.on=o.on;return l}
+const PRESETS=PRESET_DATA.map(p=>({name:p.name,cat:p.cat,wear:p.wear,lanes:p.lanes.map(laneFrom)}));
+const CATEGORIES=["Single · Effect","Single · Rhythm","Multi · Poly","Multi · Effect","Generate"];
+const slug=n=>n.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");
+const clone=o=>JSON.parse(JSON.stringify(o));
+function patternFrom(p){const pat={n:p.lanes.length,lanes:[newLane(SKIP),newLane(CRUSH),newLane(ERROR)]};p.lanes.forEach((l,i)=>pat.lanes[i]=clone(l));return pat}
+function motionWeights(rate,dice){const w=new Array(7).fill(0),d=Math.min(Math.max(dice,0),1);
+  if(d<.01){w[Math.min(rate,6)]=1;return w}
+  const width=.35+d*2.6;let sum=0;for(let i=0;i<7;i++){const x=i-rate;w[i]=Math.exp(-(x*x)/(2*width*width))*(x>0?1:.8);sum+=w[i]}
+  return w.map(v=>v/sum)}
+
+
+// =============================================================== state
+const P={mix:1,gain:24/36,wear:0,seed:20/999,bypass:false};
+let pat=patternFrom(PRESETS[1]);
+let presetName=PRESETS[1].name;
+const userPresets=[];
+let look=0;
+const st={lane:0,step:null,painting:null,menu:false,tip:null,say:null,dragVal:0,frame:0};
+try{const v=localStorage.getItem("dvdstep.look");if(v!==null)look=Math.min(2,+v|0)}catch(e){}
+
+// =============================================================== canvas + input
+const cv=document.getElementById("ui"), g=cv.getContext("2d");
+const W=1040;
+function fitCanvas(){const d=Math.min(3,Math.max(1,window.devicePixelRatio||1)),h=curH||682;if(cv.width!==W*d||cv.height!==h*d){cv.width=W*d;cv.height=h*d}g.setTransform(d,0,0,d,0,0);g.imageSmoothingEnabled=false}
+addEventListener("resize",fitCanvas);
+const M={x:-9,y:-9,down:false,pressed:false,released:false,rpressed:false,wheel:0,dbl:false,dx:0,dy:0,lastDown:0,lx:0,ly:0};
+let active=null, wheelZones=[];
+function toLocal(e){const r=cv.getBoundingClientRect();return[(e.clientX-r.left)*W/r.width,(e.clientY-r.top)*(curH||682)/r.height]}
+cv.addEventListener("pointerdown",e=>{const[x,y]=toLocal(e);M.dx+=0;M.x=x;M.y=y;
+  if(e.button===2){M.rpressed=true;return}
+  if(e.button!==0)return;
+  const now=performance.now();if(now-M.lastDown<320&&Math.abs(x-M.lx)<6&&Math.abs(y-M.ly)<6)M.dbl=true;M.lastDown=now;M.lx=x;M.ly=y;
+  M.down=true;M.pressed=true;try{cv.setPointerCapture(e.pointerId)}catch(_){} });
+cv.addEventListener("pointermove",e=>{const[x,y]=toLocal(e);if(M.down){M.dx+=x-M.x;M.dy+=y-M.y}M.x=x;M.y=y});
+const up=e=>{if(e.button===2)return;if(M.down){M.down=false;M.released=true}};
+cv.addEventListener("pointerup",up);cv.addEventListener("pointercancel",up);
+cv.addEventListener("pointerleave",e=>{if(!M.down){M.x=-9;M.y=-9}});
+cv.addEventListener("contextmenu",e=>e.preventDefault());
+cv.addEventListener("wheel",e=>{const[x,y]=toLocal(e);if(wheelZones.some(z=>x>=z[0]&&x<z[0]+z[2]&&y>=z[1]&&y<z[1]+z[3])){e.preventDefault();M.wheel+=e.deltaY<0?1:-1}},{passive:false});
+let menuRect=null;
+function blocked(x,y){return menuRect&&x>=menuRect[0]&&x<menuRect[0]+menuRect[2]&&y>=menuRect[1]&&y<menuRect[1]+menuRect[3]}
+function inR(x,y,w,h){return M.x>=x&&M.x<x+w&&M.y>=y&&M.y<y+h}
+function interact(id,x,y,w,h,opt){
+  const over=inR(x,y,w,h)&&!(opt!=="menu"&&blocked(M.x,M.y));
+  if(over&&M.pressed)active=id;
+  const isA=active===id;
+  return{hover:over,pressed:over&&M.pressed,clicked:isA&&M.released&&over,dragging:isA&&M.down,dragStart:over&&M.pressed,
+    rclick:over&&M.rpressed,dbl:over&&M.dbl,wheel:over?M.wheel:0,dx:isA?M.dx:0,dy:isA?M.dy:0};
+}
+function endFrame(){M.pressed=false;M.rpressed=false;M.dbl=false;M.wheel=0;M.dx=0;M.dy=0;if(M.released){M.released=false;active=null}}
+
+// =============================================================== drawing helpers (port of editor.rs)
+const BLUE="#0000aa",GREY="#aaaaaa",CTL="#c6c6c6",CTLH="#d6d6d6",WHITE="#ffffff",BLACK="#000000",RED="#aa0000",
+ CELL2="#e3e3e3",DOT="#7a7a7a",TRACK="#e6e6e6",TRACK_INH="#f2f2f2",DIM="#2b2b2b",CYAN="#55ffff",YELLOW="#ffff55",LRED="#ff5555",RULE="#8a8a8a";
+const SEQ_X=38,SEQ_W=964,ROW=28,LANE_H=80,TILE_H=102;
+const MONO=s=>`${s}px VT323, "Courier New", monospace`;
+const SYM=s=>`${s}px "DejaVu Sans", "Segoe UI Symbol", "Noto Sans Symbols 2", sans-serif`;
+function rectF(x,y,w,h,c){g.fillStyle=c;g.fillRect(x,y,w,h)}
+function frame(x,y,w,h,c,lw=1){g.strokeStyle=c;g.lineWidth=lw;g.strokeRect(x+lw/2,y+lw/2,w-lw,h-lw)}
+function text(x,y,align,t,font,c){g.font=font;g.fillStyle=c;
+  const h=align[0],v=align[1];g.textAlign=h==="l"?"left":h==="c"?"center":"right";g.textBaseline="middle";
+  let yy=v==="t"?y+parseFloat(font)*0.42:v==="b"?y-parseFloat(font)*0.42:y;g.fillText(t,x,yy+1);
+  return g.measureText(t).width}
+function measure(t,font){g.font=font;return g.measureText(t).width}
+function label(x,y,align,icon,t,size,c){
+  if(!icon)return text(x,y,align,t,MONO(size),c);
+  const wi=measure(icon,SYM(size*.72)),wt=measure(t,MONO(size)),gap=t?7:0,w=wi+gap+wt;
+  let left=align[0]==="l"?x:align[0]==="c"?x-w/2:x-w;
+  text(left,y,"lc",icon,SYM(size*.72),c);text(left+wi+gap,y,"lc",t,MONO(size),c);return w}
+const ditherCache={};
+function dither(x,y,w,h,c){if(w<=0||h<=0)return;
+  if(!ditherCache[c]){const o=document.createElement("canvas");o.width=2;o.height=2;const q=o.getContext("2d");q.fillStyle=c;q.fillRect(0,0,1,1);q.fillRect(1,1,1,1);ditherCache[c]=g.createPattern(o,"repeat")}
+  g.save();g.fillStyle=ditherCache[c];g.translate(Math.round(x),Math.round(y));g.fillRect(0,0,w,h);g.restore()}
+function dashedRect(x,y,w,h,c){g.fillStyle=c;
+  for(let xx=x;xx<x+w;xx+=7){const ww=Math.min(4,x+w-xx);g.fillRect(xx,y,ww,1);g.fillRect(xx,y+h-1,ww,1)}
+  for(let yy=y;yy<y+h;yy+=7){const hh=Math.min(4,y+h-yy);g.fillRect(x,yy,1,hh);g.fillRect(x+w-1,yy,1,hh)}}
+function btn(id,x,y,w,h,icon,t,on,tip){
+  const r=interact(id,x,y,w,h);
+  rectF(x,y,w,h,on?RED:r.hover?CTLH:CTL);frame(x,y,w,h,BLACK);
+  label(x+w/2,y+h/2,"cc",icon,t,h<26?18:20,on?WHITE:BLACK);
+  if(r.hover&&tip)st.tip=tip;return r}
+function track(id,x,y,w,h,v,t,inh,tip){
+  const r=interact(id,x,y,w,h);
+  rectF(x,y,w,h,inh?TRACK_INH:TRACK);
+  const fw=w*Math.min(Math.max(v,0),1);
+  dither(x,y,fw,h,inh?"rgba(0,0,0,.43)":BLACK);
+  rectF(x+fw-2,y,2,h,inh?DOT:BLACK);
+  if(inh)dashedRect(x,y,w,h,DIM);else frame(x,y,w,h,BLACK);
+  const tw=measure(t,MONO(19));
+  rectF(x+w-tw-10,y+3,tw+8,h-6,inh?TRACK_INH:TRACK);
+  text(x+w-tw-6,y+h/2,"lc",t,MONO(19),BLACK);
+  if(r.hover&&tip)st.tip=tip;
+  if(r.dragging||r.pressed)return Math.min(Math.max((M.x-x)/w,0),1);
+  return null}
+function stepper(id,x,y,w,h,val,tl,tv,tr){
+  let d=0;
+  if(btn(id+"l",x,y,24,h,"","‹",false,tl).clicked)d=-1;
+  btn(id+"v",x+28,y,w-56,h,"",val,false,tv);
+  if(btn(id+"r",x+w-24,y,24,h,"","›",false,tr).clicked)d=1;
+  return d}
+function card(x,y,w,h,title){
+  rectF(x+10,y+10,w,h,BLACK);rectF(x,y,w,h,GREY);
+  const fx=x+7,fy=y+7,fw=w-14,fh=h-14;
+  rectF(fx,fy,fw,2,WHITE);rectF(fx,fy,2,fh,WHITE);rectF(fx,fy+fh-2,fw,2,BLACK);rectF(fx+fw-2,fy,2,fh,BLACK);
+  const tw=measure(title,MONO(21));
+  rectF(x+w/2-tw/2-8,y-3,tw+16,20,GREY);text(x+w/2,y+7,"cc",title,MONO(21),BLACK)}
+
+// =============================================================== pixel displays (port of display.rs)
+const CW=75,CH=40,BG=0,INK=1,DIMI=2,ACC=3;
+const LOOKS=[
+ {name:"dither",tip:"dither: light like the plugin, black dot raster, red for what is active.",pal:[[0xE6,0xE6,0xE6],[0,0,0],[0x8A,0x8A,0x8A],[0xAA,0,0]]},
+ {name:"plot",tip:"plot: paper and ink like a pen plotter, lines instead of areas.",pal:[[232,230,222],[20,20,20],[150,148,140],[200,30,30]]},
+ {name:"phosphor",tip:"phosphor: green CRT screen.",pal:[[4,14,6],[120,255,140],[30,110,50],[220,255,220]]}];
+const BAYER=[[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
+const tr=Math.trunc, fract=x=>x-Math.trunc(x), clamp=(v,a,b)=>Math.min(Math.max(v,a),b), TAU=Math.PI*2;
+class Can{
+  constructor(look,w,h){this.w=w;this.h=h;this.px=new Uint8Array(w*h);this.look=look}
+  set(x,y,c){if(x>=0&&y>=0&&x<this.w&&y<this.h)this.px[y*this.w+x]=c}
+  shade(x,y,c,d){let on;if(this.look===1){const gap=Math.max(1,Math.round(6-d*5));on=(((x+y)%gap)+gap)%gap===0}else on=BAYER[y&3][x&3]+.5<d*16;if(on)this.set(x,y,c)}
+  rectShade(x0,y0,x1,y1,c,d){for(let y=Math.min(y0,y1);y<=Math.max(y0,y1);y++)for(let x=Math.min(x0,x1);x<=Math.max(x0,x1);x++)this.shade(x,y,c,d)}
+  rectLine(x0,y0,x1,y1,c){this.line(x0,y0,x1,y0,c);this.line(x1,y0,x1,y1,c);this.line(x1,y1,x0,y1,c);this.line(x0,y1,x0,y0,c)}
+  bar(x0,y0,x1,y1,c,d){if(this.look===1){let a=Math.min(x0,x1),b=Math.min(y0,y1),cc=Math.max(x0,x1),dd=Math.max(y0,y1);const n=tr(1+d*3);
+      for(let i=0;i<n;i++){if(a>cc||b>dd)break;this.rectLine(a,b,cc,dd,c);a+=2;b+=2;cc-=2;dd-=2}}else this.rectShade(x0,y0,x1,y1,c,d)}
+  line(x0,y0,x1,y1,c){x0|=0;y0|=0;x1|=0;y1|=0;let x=x0,y=y0;const dx=Math.abs(x1-x0),dy=-Math.abs(y1-y0),sx=x0<x1?1:-1,sy=y0<y1?1:-1;let err=dx+dy,n=0;
+    for(;;){this.set(x,y,c);if(x===x1&&y===y1||n++>400)break;const e2=2*err;if(e2>=dy){err+=dy;x+=sx}if(e2<=dx){err+=dx;y+=sy}}}
+  plot(x0,x1,y0,y1,c,f){let prev=null;for(let x=x0;x<=x1;x++){const t=(x-x0)/Math.max(x1-x0,1);const v=clamp(f(t),-.2,1.2);const y=y1-Math.round((y1-y0)*v);
+    if(prev)this.line(prev[0],prev[1],x,y,c);else this.set(x,y,c);prev=[x,y]}}
+  area(x0,x1,y0,y1,c,d,f){for(let x=x0;x<=x1;x++){const t=(x-x0)/Math.max(x1-x0,1);const v=clamp(f(t),0,1);const top=y1-Math.round((y1-y0)*v);
+    if(this.look===1){if(x%3===0)this.line(x,top,x,y1,c)}else for(let y=top;y<=y1;y++)this.shade(x,y,c,d)}this.plot(x0,x1,y0,y1,c,f)}
+  vlineDashed(x,c){for(let y=0;y<this.h;y+=2)this.set(x,y,c)}
+}
+function hash(n){n=n>>>0;n=Math.imul(n^(n>>>16),0x7feb352d);n=Math.imul(n^(n>>>15),0x846ca68b);n^=n>>>16;return(n>>>0)/4294967296}
+function wave(t){const e=Math.exp(-t*3);return Math.sin(t*26)*(.35+.65*e)*.5}
+const DL=2,DR=CW-3,DT=2,DB=CH-3,MID=CH/2;
+function playhead(c,play){if(play>=0){const x=DL+tr((DR-DL)*play);c.line(x,DT,x,DB,ACC)}}
+function drawKnob(c,dev,vr,i,k,play,tick){const v=k[i];[dSkip,dScratch,dSpin,dCrush,dError][dev](c,vr,i,v,k,play,tick)}
+function dSkip(c,vr,i,v,k,play,tick){
+  const rev=.12+.17*k[0];
+  if(i===0){const cx=DL,cy=DB+30;
+    for(let ring=0;ring<12;ring++){const r=14+ring*4.6,col=ring%3===0?INK:DIMI;for(let s=0;s<90;s++){const a=-Math.PI/2*(s/89);c.set(cx+tr(Math.cos(a)*r),cy+tr(Math.sin(a)*r),col)}}
+    const r=14+v*50,a=-.5,lx=cx+tr(Math.cos(a)*r),ly=cy+tr(Math.sin(a)*r);c.rectShade(lx-1,ly-1,lx+1,ly+1,ACC,1);
+    for(let s=0;s<60;s++){const aa=a-(s/59)*(1-v*.4);c.set(cx+tr(Math.cos(aa)*(r+3)),cy+tr(Math.sin(aa)*(r+3)),ACC)}}
+  else if(i===1){const syn=pick(SYNCS,v);
+    for(let b=0;b<=8;b++){const x=DL+tr((DR-DL)*b/8);c.line(x,DT,x,DT+(b%4===0?6:3),DIMI)}
+    const step=syn===0?rev/2/.25*(DR-DL)/8:SYNC_BEATS[syn]*4*(DR-DL)/8;
+    let x=DL,n=0;while(x<=DR&&n<40){const xi=tr(x);c.line(xi,MID-2,xi,DB,syn===0?INK:ACC);x+=Math.max(step,2);n++}
+    c.line(DL,DB,DR,DB,DIMI)}
+  else if(i===2){const gap=.04+v*.36;
+    c.area(DL,DR,DT+4,DB,INK,.55,t=>{const ph=fract(t*3);return ph<gap?0:.5+wave(ph)*.9});
+    for(let j=0;j<3;j++){const x=DL+tr((DR-DL)*j/3),w=Math.max(tr((DR-DL)/3*gap),1);c.line(x,DT,x+w,DT,ACC);c.line(x,DT,x,DT+2,ACC);c.line(x+w,DT,x+w,DT+2,ACC)}}
+  else if(i===3){for(let r=0;r<4;r++){const y0=DT+r*9,deg=Math.min(v*r*.6,1),lv=Math.max(16-deg*13,2);
+      c.plot(DL,DR,y0,y0+7,r===0?INK:deg>.5?ACC:INK,t=>{let q=.5+wave(t)*.9;const n=60-deg*50;const q2=.5+wave(Math.floor(t*n)/n)*.9;q=q+(q2-q)*deg;return Math.round(q*lv)/lv})}}
+  else if(i===4){const n=TRACK_N[pick(TRACKS,v)];c.line(DL,DB,DR,DB,DIMI);const w=Math.max(tr((DR-DL-4)/13),1);
+    for(let j=0;j<13;j++){const x=DR-j*w;c.line(x,DB-2,x,DB,j<n?INK:DIMI)}
+    const x1=DR,x0=DR-n*w,h=Math.min(6+n*2,DB-DT-2);let prev=[x1,DB-3];
+    for(let s=1;s<=20;s++){const t=s/20,x=x1+tr((x0-x1)*t),y=DB-3-tr(Math.sin(t*Math.PI)*h);c.line(prev[0],prev[1],x,y,ACC);prev=[x,y]}}
+  else{c.line(DL,MID,DR,MID,DIMI);const cx=tr((DL+DR)/2);c.line(cx,DT,cx,DB,DIMI);
+    for(let j=0;j<28;j++){const a=hash(j*7)*TAU,r=hash(j*13+1)*v*16+.5;c.set(cx+tr(Math.cos(a)*r*2),MID+tr(Math.sin(a)*r),INK)}
+    const a=hash(tr(tick/12))*TAU,r=hash(tr(tick/12)+99)*v*16,x=cx+tr(Math.cos(a)*r*2),y=MID+tr(Math.sin(a)*r);c.rectShade(x-1,y-1,x+1,y+1,ACC,1)}
+  if(i===2||i===3)playhead(c,play)}
+function hand(k,t){const cyc=CYCLE_N[pick(CYCLES,k[1])],q=fract(t*cyc),x=1-Math.abs(2*q-1),s=.5-.5*Math.cos(Math.PI*x),h=x+(s-x)*k[2];return(.15+.85*k[0])*h}
+function dScratch(c,vr,i,v,k,play){
+  if(i<=2){c.line(DL,DB,DR,DB,DIMI);c.area(DL,DR,DT,DB,INK,.3,t=>hand(k,t));
+    if(i===0){const y=DB-tr((DB-DT)*(.15+.85*v));c.line(DL,y,DR,y,ACC);c.line(DR-1,y,DR-1,DB,ACC);c.line(DR-3,y,DR,y,ACC)}
+    else if(i===1){const cyc=CYCLE_N[pick(CYCLES,v)];for(let j=0;j<=cyc;j++){const x=DL+tr((DR-DL)*j/cyc);c.line(x,DB-3,x,DB,ACC);c.set(x,DT,ACC)}c.plot(DL,DR,DT,DB,ACC,t=>hand(k,t))}
+    else{const kk=k.slice();kk[2]=0;c.plot(DL,DR,DT,DB,DIMI,t=>hand(kk,t));c.plot(DL,DR,DT,DB,ACC,t=>hand(k,t))}}
+  else if(i===3){c.plot(DL,DR,DT,DB-8,INK,t=>hand(k,t));const cyc=CYCLE_N[pick(CYCLES,k[1])];
+    for(let x=DL;x<=DR;x++){const t=(x-DL)/(DR-DL);if(fract(t*cyc*8)>v*.8)c.line(x,DB-5,x,DB,INK);else c.set(x,DB,ACC)}}
+  else if(i===4){c.plot(DL,DR,DT,DB,DIMI,t=>hand(k,t));const n=tr(4+(1-v)*30);c.plot(DL,DR,DT,DB,ACC,t=>hand(k,Math.floor(t*n)/n))}
+  else{for(let x=DL;x<=DR;x++){const s=(x-DL)/(DR-DL),hz=.1+.9*Math.pow(s,.5+v*2),top=DB-tr((DB-DT)*hz);for(let y=top;y<=DB;y++)c.shade(x,y,INK,.25+.5*(1-(y-top)/(DB-DT)))}
+    c.plot(DL,DR,DT,DB,ACC,s=>.1+.9*Math.pow(s,.5+v*2))}
+  if(i<3)playhead(c,play)}
+function spinSpeed(vr,k,t){const time=.15+.85*k[0],e=.4+k[1]*2.6,floor=k[5]*.9,x=Math.min(t/time,1);let s;
+  if(vr===1)s=floor+(1-floor)*Math.pow(x,e);
+  else if(vr===2){const h=Math.min(t*2,1.999);s=h<1?floor+(1-floor)*Math.pow(1-h,e):floor+(1-floor)*Math.pow(h-1,e)}
+  else if(vr===3)s=1+Math.abs(fract(Math.sin(Math.floor(t*9))*43758.5))*(.2+k[0]*.9)*.5-.25;
+  else s=floor+(1-floor)*Math.pow(1-x,e);
+  if(k[2]>.02){const lv=24-k[2]*20;return Math.round(s*lv)/lv}return s}
+function dSpin(c,vr,i,v,k,play){const sp=t=>spinSpeed(vr,k,t)*.9;
+  if(i===0||i===1||i===2||i===5){c.line(DL,DB,DR,DB,DIMI);c.area(DL,DR,DT,DB,INK,.3,sp);
+    if(i===0)c.vlineDashed(DL+tr((DR-DL)*(.15+.85*v)),ACC);
+    else if(i===5){const y=DB-tr((DB-DT)*v*.81);c.line(DL,y,DR,y,ACC)}
+    else c.plot(DL,DR,DT,DB,ACC,sp)}
+  else if(i===3){const n=18,w=tr((DR-DL)/n);for(let j=0;j<n;j++){const t=j/n,s=Math.min(spinSpeed(vr,k,t),1),rep=hash(j*31)<v*(1-s)*1.6,h=tr((DB-DT)*(.25+.75*s)),x=DL+j*w;
+      c.bar(x,DB-h,x+w-2,DB,rep?ACC:INK,rep?.9:.45)}}
+  else{c.plot(DL,DR,DT,DB,DIMI,sp);c.plot(DL,DR,DT,DB,ACC,t=>{const s=Math.min(spinSpeed(vr,k,t),1),bits=16-v*(1-s)*13,lv=Math.pow(2,Math.min(bits,6)-1);return .5+Math.round(Math.sin(t*40)*.4*s*lv)/lv})}
+  playhead(c,play)}
+function dCrush(c,vr,i,v,k,play,tick){const sine=t=>.5+.42*Math.sin(t*TAU*2);
+  if(i===0){c.plot(DL,DR,DT,DB,DIMI,sine);const n=tr(3+Math.pow(1-v,2)*40);c.plot(DL,DR,DT,DB,ACC,t=>sine(Math.floor(t*n)/n))}
+  else if(i===1){const lv=Math.max(Math.pow(2,(crushBits(v)-1)*.3),1);for(let j=0;j<=Math.min(tr(lv),16);j++){const y=DB-tr((DB-DT)*j/lv);c.line(DL,y,DL+2,y,DIMI)}
+    c.plot(DL,DR,DT,DB,DIMI,sine);c.plot(DL,DR,DT,DB,ACC,t=>Math.round(sine(t)*lv)/lv)}
+  else if(i===2){const cut=.2+v*.8;for(let x=DL;x<=DR;x++){const f=(x-DL)/(DR-DL),img=Math.abs(fract(f*7)-.5)<.08,lvl=img?.85:.35,gg=f<cut?1:Math.max(1-(f-cut)*4,0),top=DB-tr((DB-DT)*lvl*gg);for(let y=top;y<=DB;y++)c.shade(x,y,INK,.5)}
+    c.plot(DL,DR,DT,DB,ACC,f=>f<cut?.95:Math.max(.95-(f-cut)*4,0))}
+  else if(i===3){c.line(DL,MID,DR,MID,DIMI);c.line(tr((DL+DR)/2),DT,tr((DL+DR)/2),DB,DIMI);const gg=1+v*5;c.plot(DL,DR,DT,DB,ACC,t=>{const x=t*2-1;return .5+Math.tanh(x*gg)/Math.tanh(gg)*.45})}
+  else if(i===4){for(let row=0;row<8;row++)for(let b=0;b<16;b++){const x=DL+1+b*4,y=DT+1+row*4,n=row*16+b+tr(tick/6)*131,on=hash(n)<.5,flip=hash(n^0x5555)<v*.18,col=flip?ACC:on?INK:DIMI;
+      if(flip||on)c.rectShade(x,y,x+2,y+2,col,flip?1:.8);else c.set(x+1,y+1,col)}}
+  else{const s=(v-.5)*2,r0=k[0];c.line(DL,DB,DR,DB,DIMI);c.area(DL,DR,DT,DB,INK,.25,t=>1-clamp(r0+s*t*.6,0,1));c.plot(DL,DR,DT,DB,ACC,t=>1-clamp(r0+s*t*.6,0,1));playhead(c,play)}
+  if(i<2)playhead(c,play)}
+function dError(c,vr,i,v,k,play,tick){const elen=.2+.8*k[0];
+  if(i===0){const xe=DL+tr((DR-DL)*(.2+.8*v));c.area(DL,DR,DT+6,DB,INK,.45,t=>.5+wave(fract(t*4))*.9);
+    for(let x=DL;x<=xe;x++)for(let y=DT;y<=DB;y++)if((x+y)%2===0)c.set(x,y,BG);c.line(DL,DT+2,xe,DT+2,ACC);c.line(xe,DT,xe,DB,ACC)}
+  else if(i===1){const b=pick(BLOCKS,v),n=Math.pow(2,b+1),w=Math.max(tr((DR-DL)/n),1);
+    for(let j=0;j<n;j++){const x=DL+j*w;if(j===n-1)c.bar(x,DT+6,x+w-2,DB,ACC,.9);else{c.rectLine(x,DT+6,x+w-2,DB,INK);c.rectShade(x+2,DT+8,x+w-4,DB-2,DIMI,.5)}}}
+  else if(i===2){c.area(DL,DR,DT,DB,INK,.4,f=>Math.max(.9-f*v*1.4,.05)*(.7+.3*Math.abs(Math.sin(f*23))));c.plot(DL,DR,DT,DB,ACC,f=>Math.max(.9-f*v*1.4,.05))}
+  else if(i===3){c.line(DL,MID,DR,MID,DIMI);const n=tr(v*40);for(let j=0;j<n;j++){const x=DL+tr(hash(j*17+tr(tick/8))*(DR-DL)),h=3+tr(hash(j*5+3)*12);c.line(x,MID-h,x,MID+h,hash(j+77)<.3?ACC:INK)}}
+  else if(i===4){const xe=DL+tr((DR-DL)*Math.min(elen,.7));c.line(DL,DB,xe,DB,DIMI);c.plot(xe,DR,DT,DB,ACC,t=>v<.05?1:Math.pow(Math.min(t/(v*.9+.05),1),1.5));c.vlineDashed(xe,DIMI)}
+  else{c.line(DL,DB,DR,DB,DIMI);const n=1+tr(v*6);for(let j=0;j<n;j++){const x0=DR-4-(j+1)*tr((DR-DL-6)/7),h=4+j*4;let prev=[DR-2,DB-1];
+      for(let s=1;s<=16;s++){const t=s/16,x=DR-2+tr((x0-DR+2)*t),y=DB-1-tr(Math.sin(t*Math.PI)*h);c.line(prev[0],prev[1],x,y,j===n-1?ACC:INK);prev=[x,y]}}}
+  if(i===0||i===4)playhead(c,play)}
+function drawFill(c,lane,playCycle,playStep){
+  const fl=1,fr=c.w-2,ft=1,fb=c.h-2,every=FILL_EVERY[lane.fill_every],cycles=clamp(every*2,2,16),w=tr((fr-fl+1)/cycles),flen=Math.min(FILL_LEN[lane.fill_len],lane.len);
+  for(let cy=0;cy<cycles;cy++){const x0=fl+cy*w,x1=x0+w-2,isFill=(cy+1)%every===0,cur=playCycle>=0&&cy===((playCycle%cycles)+cycles)%cycles;
+    if(lane.fill_on&&!isFill)c.rectLine(x0,ft+4,x1,fb,DIMI);else c.bar(x0,ft+4,x1,fb,INK,.3);
+    if(isFill){const fw=Math.max(tr((w-2)*flen/lane.len),1),h=tr((fb-ft-4)*(.5+.5*lane.fill_amt));c.bar(x1-fw,fb-h,x1,fb,ACC,.9)}
+    if(cur){c.line(x0,ft+1,x1,ft+1,ACC);if(playStep>=0){const x=x0+tr((w-2)*playStep/lane.len);c.line(x,ft,x,fb,ACC)}}}}
+const offs={};
+function showCan(id,c,x,y,w,h){let o=offs[id];if(!o||o.width!==c.w||o.height!==c.h){o=offs[id]=document.createElement("canvas");o.width=c.w;o.height=c.h;o._ctx=o.getContext("2d");o._img=o._ctx.createImageData(c.w,c.h)}
+  const pal=LOOKS[c.look].pal,d=o._img.data;for(let i=0;i<c.px.length;i++){const p=pal[c.px[i]];d[i*4]=p[0];d[i*4+1]=p[1];d[i*4+2]=p[2];d[i*4+3]=255}
+  o._ctx.putImageData(o._img,0,0);g.imageSmoothingEnabled=false;g.drawImage(o,x,y,w,h)}
+
+function drawDice(c,rate,dice,playing,on){const w=motionWeights(rate,dice),max=Math.max(...w,1e-6),fl=1,fr=c.w-2,ft=1,fb=c.h-2,n=7,cw=tr((fr-fl+1)/n);for(let i=0;i<n;i++){const x0=fl+i*cw,x1=x0+cw-2;c.line(x0,fb,x1,fb,DIMI);const h=Math.round((fb-ft)*w[i]/max);if(h<=0)continue;const col=!on?DIMI:i===playing?ACC:INK;if(i===rate){c.rectLine(x0,fb-h,x1,fb,col);c.rectShade(x0+1,fb-h+1,x1-1,fb-1,col,i===playing?1:.5)}else c.bar(x0,fb-h,x1,fb,col,i===playing?1:.45)}}
+// =============================================================== the sequencer (port of dsp.rs on_step, visual part only)
+function rng(seed){let s=seed>>>0;return{f(){s=(s+0x6D2B79F5)>>>0;let t=s;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return((t^(t>>>14))>>>0)/4294967296},below(n){return Math.min(n-1,Math.floor(this.f()*n))}}}
+const stepSeed=(seed,li,n)=>(Math.imul(seed+1,0x9E3779B1)^Math.imul(li+7,0x85EBCA77)^Math.imul(n+13,0xC2B2AE3D))>>>0;
+function condOk(c,fillCycle,cycle,r){switch(c){case 0:return true;case 1:return fillCycle;case 2:return!fillCycle;case 3:return cycle%2===0;case 4:return cycle%4===0;case 5:return r.f()<.75;case 6:return r.f()<.5;case 7:return r.f()<.25}}
+const E={playing:false,beat:0,lanes:[0,1,2].map(()=>({lastN:null,trig:null,step:-1,cycle:0})),demoDry:false};
+function resetEngine(){for(const s of E.lanes){s.lastN=null;s.trig=null;s.step=-1;s.cycle=0}}
+function onStep(n,lane,li,ls,beat){
+  const len=lane.len,pos=((n%len)+len)%len,cycle=Math.floor(n/len),every=FILL_EVERY[lane.fill_every],fillCycle=((cycle+1)%every+every)%every===0,span=SPANS[lane.span];
+  const T=ls.trig;if(T&&n>=T.n0&&n<T.n0+span&&beat<T.t0+T.len)return;
+  const r=rng(stepSeed(Math.round(P.seed*999),li,n)),step=lane.steps[pos],flen=Math.min(FILL_LEN[lane.fill_len],len),inFill=fillCycle&&pos>=len-flen;
+  let inten=0,v=step.on?step.var:lane.var,fire;
+  if(lane.fill_on){if(inFill){const k=pos-(len-flen);inten=lane.fill_amt*(.35+.65*(k+1)/flen);if(!step.on&&r.f()<lane.fill_amt*.8)v=VAR_RND;fire=!step.on||condOk(step.cond,fillCycle,cycle,r)}else fire=false}
+  else{const base=lane.mode==="whole"?true:step.on;fire=base&&(!step.on||condOk(step.cond,fillCycle,cycle,r))}
+  if(!fire)return;
+  const rr=[];for(let i=0;i<8;i++)rr.push(r.f());
+  if(v===VAR_RND||r.f()<lane.vary*.2)v=r.below(NV);
+  const k=DEVS[lane.device].knobs.map((spec,i)=>clamp(knobOf(lane,step,i)+(rr[i]-.5)*lane.vary*.45+spec.wear*(P.wear+inten*1.2),0,1));
+  // the motion loop length: fixed, or rolled from the dice distribution
+  let mr=lane.motion_rate;
+  if(lane.motion_dice>.01){const w=motionWeights(lane.motion_rate,lane.motion_dice);let u=r.f();for(let i=0;i<7;i++){if(u<w[i]){mr=i;break}u-=w[i]}}
+  if(inten>.55&&mr+1<MOTION_BEATS.length)mr++;
+  const sb=RATES[lane.rate][1];
+  ls.trig={n0:n,t0:n*sb,len:span*sb,dev:lane.device,var:v,k,fill:inFill,motion:lane.motion,mr,mBeats:Math.min(MOTION_BEATS[mr],span*sb)}}
+function engine(beat){
+  E.beat=beat;
+  for(let li=0;li<MAX_LANES;li++){const ls=E.lanes[li];
+    if(li>=pat.n||!E.playing){ls.step=-1;ls.trig=null;ls.lastN=null;continue}
+    const lane=pat.lanes[li],sb=RATES[lane.rate][1],n=Math.floor(beat/sb);
+    ls.step=((n%lane.len)+lane.len)%lane.len;ls.cycle=Math.floor(n/lane.len);
+    if(ls.lastN!==n){ls.lastN=n;if(!E.demoDry&&lane.on&&!P.bypass)onStep(n,lane,li,ls,beat)}
+    if(ls.trig&&(beat>=ls.trig.t0+ls.trig.len||beat<ls.trig.t0-1e-6||!lane.on))ls.trig=null}}
+const isActive=li=>!!E.lanes[li].trig;
+const leadLane=()=>{for(let i=pat.n-1;i>=0;i--)if(isActive(i))return i;return 0};
+function trigProgress(t){return clamp((E.beat-t.t0)/t.len,0,1)}
+// how far the read head lags the transport (beats), so the disc shows what the device does
+function lagOf(t){const el=E.beat-t.t0,p=trigProgress(t),k=t.k;let lag=0;
+  if(t.dev===SKIP){const rev=revBeats(k);if(t.var===1)lag=rev*TRACK_N[pick(TRACKS,k[4])];else if(t.var===2){const f=rev/8;lag=el-(el%f)+rev}else lag=el-(el%rev)+rev}
+  else if(t.dev===SCRATCH)lag=hand(k,p)*.5;
+  else if(t.dev===SPIN){let s=0;const N=16;for(let i=0;i<N;i++)s+=1-Math.min(spinSpeed(t.var,k,p*i/N),1);lag=s/N*el}
+  else if(t.dev===ERROR)lag=t.var===2?-(.5+k[5]):t.var===3?el*.5:el;
+  if(t.motion!==0)lag+=el%t.mBeats;return lag}
+function revBeats(k){const sy=pick(SYNCS,k[1]);return sy===0?(.12+.17*k[0])*2:SYNC_BEATS[sy]}
+// the segment the read head loops right now (beats) and how many times it restarted
+function loopOf(t){const el=Math.max(0,E.beat-t.t0),k=t.k;
+  if(t.motion===1||t.motion===2){const L=t.mBeats;return{len:L,pos:(el%L)/L,idx:Math.floor(el/L)}}
+  if(t.motion===3){const L=t.mBeats*.6;return{len:L,pos:(el%L)/L,idx:Math.floor(el/L)}}
+  if(t.dev===SKIP){
+    if(t.var===1)return{len:0,pos:0,idx:el>.03?1:0};
+    if(t.var===2){const q=Math.min(3,Math.floor(trigProgress(t)*4)),L=(8/75)*2/Math.pow(2,q);return{len:L,pos:(el%L)/L,idx:q*100+Math.floor(el/L)}}
+    const L=revBeats(k);return{len:L,pos:(el%L)/L,idx:Math.floor(el/L)}}
+  if(t.dev===ERROR){const elen=(.2+.8*k[0])*t.len;if(el>=elen)return{len:0,pos:0,idx:-1};
+    if(t.var===0){const L=Math.min(BLOCK_BEATS[pick(BLOCKS,k[1])],t.len);return{len:L,pos:(el%L)/L,idx:Math.floor(el/L)}}
+    if(t.var===1)return{len:0,pos:0,idx:Math.floor(el/.024)};
+    if(t.var===2)return{len:0,pos:0,idx:1}}
+  return{len:0,pos:0,idx:0}}
+
+
+// =============================================================== the window
+const PANEL_H=30+4*38+TILE_H+18;
+const heightFor=n=>196+30+80*n+4+22+PANEL_H+8+40;
+let curH=0;
+function draw(){
+  st.frame++;st.tip=null;wheelZones=[];
+  const want=heightFor(pat.n);if(want!==curH){curH=want;fitCanvas()}
+  menuRect=st.menu?menuBox():null;
+  rectF(0,0,W,curH,BLUE);
+  if(st.lane>=pat.n){st.lane=0;st.step=null}
+  drawDisc();
+  text(264,10,"lt","dvd.step",MONO(36),WHITE);
+  const y=64;
+  card(264,y,184,112,"Output");
+  paramRow("mix",286,y+26,140,"◐","Mix",Math.round(P.mix*100)+" %","Mix: amount of effect. 0 % = dry, 100 % = effect only.");
+  const db=-24+P.gain*36;paramRow("gain",286,y+64,140,"▶","Out",(db>=0?"+":"")+db.toFixed(1)+" dB","Out: output level, -24 to +12 dB.");
+  card(464,y,184,112,"Disc");
+  paramRow("wear",486,y+26,140,"░","Wear",Math.round(P.wear*100)+" %","Wear: the big knob. Moves every device from a clean to a scratched disc. Good for automation.");
+  paramRow("seed",486,y+64,140,"#","Seed",String(Math.round(P.seed*999)),"Seed: same seed = same randomness at the same song position. Another seed = another version.");
+  chainCard(664,y,360,112);
+  const lb=lanes(196);
+  panel(lb+22);
+  presetBar();
+  status();
+  endFrame();
+  requestAnimationFrame(tick);
+}
+function paramRow(key,x,y,w,icon,name,txt,tip){
+  label(x,y+ROW/2,"lc",icon,name,21,BLACK);
+  if(interact("pl"+key,x,y,60,ROW).hover)st.tip=tip;
+  const nv=track("pt"+key,x+64,y,w-64,ROW,P[key],txt,false,tip);
+  if(nv!==null)P[key]=nv}
+function chainCard(x,y,w,h){
+  card(x,y,w,h,"Chain");const n=pat.n,bw=98;
+  for(let i=0;i<MAX_LANES;i++){const bx=x+22+i*(bw+16),by=y+26;
+    if(i<n){const d=DEVS[pat.lanes[i].device];
+      if(btn("chain"+i,bx,by,bw,ROW,d.glyph,LANE_NAMES[i]+" "+d.name,st.lane===i,`Lane ${LANE_NAMES[i]}: ${d.tip} Click to show its device below.`).clicked){st.lane=i;st.step=null}
+      if(i+1<n)text(bx+bw+8,by+ROW/2,"cc","→",SYM(12),BLACK);
+      if(n>1&&btn("chainx"+i,bx,y+64,bw,ROW,"✕","remove",false,`Remove lane ${LANE_NAMES[i]}.`).clicked){
+        for(let j=i;j<MAX_LANES-1;j++)pat.lanes[j]=pat.lanes[j+1];pat.lanes[MAX_LANES-1]=newLane(ERROR);pat.n--;st.lane=Math.min(st.lane,pat.n-1);st.step=null;resetEngine();return}}
+    else if(i===n){if(btn("chainadd",bx,by,bw,ROW,"+","lane",false,"Add a lane after this one. Up to three devices in series.").clicked){
+        const used=pat.lanes.slice(0,n).map(l=>l.device);const d=[CRUSH,ERROR,SCRATCH,SPIN,SKIP].find(d=>!used.includes(d));
+        pat.lanes[n]=newLane(d===undefined?CRUSH:d);pat.n++;st.lane=n;st.step=null}}
+    else dashedRect(bx,by,bw,ROW,RULE)}}
+function lanes(top){
+  const n=pat.n,bottom=top+30+n*LANE_H+4;
+  card(16,top,1008,bottom-top,n===1?"Lane A":n===2?"Lanes · A → B":"Lanes · A → B → C");
+  if(!M.down)st.painting=null;
+  for(let li=0;li<n;li++)lane(li,top+28+li*LANE_H);
+  return bottom}
+function lane(li,y){
+  const x0=SEQ_X,sel=st.lane===li,l=pat.lanes[li],dv=DEVS[l.device];
+  if(btn("chip"+li,x0,y,40,ROW,"",LANE_NAMES[li],sel,`Lane ${LANE_NAMES[li]}: show its device below.`).clicked){st.lane=li;st.step=null}
+  let d=stepper("dev"+li,x0+48,y,230,ROW,dv.glyph+" "+dv.name,"Other device.",dv.tip,"Other device.");
+  if(d){setDevice(l,(l.device+d+5)%5);st.lane=li;st.step=null}
+  if(btn("whole"+li,x0+286,y,80,ROW,"","whole",l.mode==="whole","whole: every step fires. Set steps switch variant, condition and values.").clicked)l.mode="whole";
+  if(btn("steps"+li,x0+370,y,80,ROW,"","steps",l.mode==="steps","steps: only set steps fire, the rest stays dry.").clicked)l.mode="steps";
+  if(btn("fill"+li,x0+458,y,96,ROW,"","fill x"+FILL_EVERY[l.fill_every],l.fill_on,"Fill on: the lane stays dry and only plays a varied fill at the end of every x-th cycle. Settings below.").clicked)l.fill_on=!l.fill_on;
+  if(btn("motion"+li,x0+558,y,104,ROW,"","~ "+MOTIONS[l.motion].name,l.motion!==0,"Motion: repeat, roll or stretch after the device. Click to cycle, details below.").clicked)l.motion=(l.motion+1)%4;
+  d=stepper("len"+li,x0+670,y,96,ROW,String(l.len).padStart(2,"0"),"Fewer steps.","Steps in this lane (1 to 32). Different lengths make polyrhythms.","More steps.");
+  l.len=clamp(l.len+d,1,MAX_STEPS);
+  d=stepper("rate"+li,x0+770,y,100,ROW,RATES[l.rate][0],"Shorter steps.","Step length. 1/20 and 1/28 are quintuplets and septuplets.","Longer steps.");
+  if(d)l.rate=clamp(l.rate-d,0,RATES.length-1);
+  const tw=28,tx=x0+SEQ_W-3*tw-8;
+  if(btn("mute"+li,tx,y,tw,ROW,"⊘","",!l.on,`Mute lane ${LANE_NAMES[li]}.`).clicked)l.on=!l.on;
+  if(btn("rnd"+li,tx+tw+4,y,tw,ROW,"⚄","",false,"Rolls steps and variants, within the device.").clicked){
+    const r=rng((st.frame*7919)^li);for(let i=0;i<MAX_STEPS;i++){if(i<l.len&&r.f()<.22){const s=S(r.below(NV));if(r.f()<.25)s.cond=1+r.below(7);l.steps[i]=s}else l.steps[i]=emptyStep()}st.step=null}
+  if(btn("clr"+li,tx+2*(tw+4),y,tw,ROW,"✕","",false,`Clears the steps of lane ${LANE_NAMES[li]}.`).clicked){l.steps=Array.from({length:MAX_STEPS},emptyStep);st.step=null}
+
+  const cy=y+36,gw=(SEQ_W-56)/8,cw=(gw-6)/4,ls=E.lanes[li],play=ls.step,act=isActive(li),names=dv.vars,flen=Math.min(FILL_LEN[l.fill_len],l.len);
+  wheelZones.push([x0,cy,SEQ_W,ROW]);
+  for(let si=0;si<MAX_STEPS;si++){
+    const gi=Math.floor(si/4),rx=x0+gi*(gw+8)+(si%4)*(cw+2),s=l.steps[si];
+    if(si>=l.len){dashedRect(Math.round(rx),cy,Math.round(cw),ROW,RULE);continue}
+    const playing=l.on&&play===si,fires=s.on||l.mode==="whole";
+    let bg=playing&&act&&(fires||l.fill_on)?RED:playing?"#888888":gi%2===1?CELL2:WHITE;
+    rectF(rx,cy,cw,ROW,bg);if(!l.on){g.fillStyle="rgba(0,0,170,.45)";g.fillRect(rx,cy,cw,ROW)}
+    const ink=bg===RED?WHITE:BLACK;
+    if(s.on){text(rx+cw/2,cy+ROW/2+1,"cc",s.var===VAR_RND?"?":"abcd"[s.var],MONO(22),ink);
+      const c=CONDS[s.cond].short;if(c)text(rx+cw-2,cy-1,"rt",c,MONO(15),ink===WHITE?WHITE:RED);
+      if(hasLock(s))rectF(rx+2,cy+2,3,3,ink===WHITE?WHITE:RED)}
+    else if(l.mode==="whole"&&!l.fill_on)dither(rx+3,cy+ROW-6,cw-6,3,ink===WHITE?WHITE:BLACK);
+    else{const sz=si%4===0?6:4;rectF(rx+cw/2-sz/2,cy+ROW/2-sz/2,sz,sz,playing?WHITE:DOT)}
+    if(l.fill_on&&si>=l.len-flen)rectF(rx,cy+ROW+2,cw,3,RED);
+    if(sel&&st.step===si)frame(rx-2,cy-2,cw+4,ROW+4,BLACK,2);
+    const it=interact("cell"+li+"_"+si,rx,cy,cw,ROW);
+    if(!it.hover)continue;
+    const nm=`${LANE_NAMES[li]}·${String(si+1).padStart(2,"0")}`;
+    if(s.on){const v=s.var===VAR_RND?"random variant":names[s.var];st.tip=`${nm}: ${v}, ${CONDS[s.cond].label}. Click: edit. Right click: clear. Wheel: variant.`}
+    else{const v=l.var===VAR_RND?"?":names[l.var];st.tip=`${nm}: empty. Click sets the lane variant "${v}", drag to paint.`}
+    if(M.pressed){if(s.on){const same=sel&&st.step===si;st.lane=li;st.step=same?null:si}else{l.steps[si]=S(l.var);st.painting=li;st.lane=li}}
+    else if(M.down&&st.painting===li&&!s.on)l.steps[si]=S(l.var);
+    if(it.rclick&&s.on){l.steps[si]=emptyStep();if(sel&&st.step===si)st.step=null}
+    if(it.wheel&&s.on){const v=((s.var+Math.sign(it.wheel))%(NV+1)+NV+1)%(NV+1);s.var=v;st.say=[`${nm}: ${v===VAR_RND?"random":names[v]}`,performance.now()]}
+  }}
+function rowLabel(x0,y,icon,name,tip){label(x0,y+ROW/2,"lc",icon,name,21,BLUE);if(interact("rl"+name,x0,y,120,ROW).hover)st.tip=tip}
+function panel(top){
+  const li=st.lane,l=pat.lanes[li];let si=st.step;if(si!==null&&!l.steps[si].on){si=null;st.step=null}
+  const dv=DEVS[l.device],dev=l.device,bottom=top+PANEL_H;
+  card(16,top,1008,bottom-top,si!==null?`${LANE_NAMES[li]}·${String(si+1).padStart(2,"0")} · ${dv.glyph} ${dv.name} · Step`:`${LANE_NAMES[li]} · ${dv.glyph} ${dv.name} · ${dv.model}`);
+  const x0=SEQ_X,lx=x0+132;let y=top+28;
+  const cur=si!==null?l.steps[si].var:l.var;
+  rowLabel(x0,y,"◆","Variant",si!==null?"Variant of this step.":"Lane variant: used by whole mode, by fills and by newly set steps.");
+  for(let v=0;v<=NV;v++){const t=v<NV?dv.vars[v]:"?",tip=v<NV?dv.vtips[v]:"?: a different variant on every trigger.";
+    if(btn("var"+v,lx+v*128,y,v<NV?124:52,ROW,"",t,cur===v,tip).clicked){if(si!==null)l.steps[si].var=v;else l.var=v}}
+  if(si!==null&&btn("back",x0+SEQ_W-120,y,120,ROW,"←","Lane",false,"Back to the values of the whole lane.").clicked)st.step=null;
+  if(btn("look",x0+SEQ_W-240,y,110,ROW,"◫",LOOKS[look].name,false,"Switch the displays. "+LOOKS[look].tip).clicked){look=(look+1)%3;try{localStorage.setItem("dvdstep.look",look)}catch(e){}}
+  y+=38;
+  const lead=leadLane(),T=E.lanes[li].trig,play=lead===li&&T?trigProgress(T):-1,varNow=T?T.var:Math.min(cur,NV-1);
+  const kv=dv.knobs.map((_,i)=>si!==null?knobOf(l,l.steps[si],i):l.knobs[i]);
+  const tw=(SEQ_W-60)/6;
+  dv.knobs.forEach((k,i)=>{
+    const tx=x0+i*(tw+12),v=kv[i],inh=si!==null&&l.steps[si].lock[i]<0;
+    text(tx,y+10,"lc",k.name,MONO(21),BLACK);
+    text(tx+tw,y+10,"rc",knobLabel(k,v),MONO(19),inh?DIM:RED);
+    const dx=tx,dy=y+22,dw=tw,dh=TILE_H-22;
+    const c=new Can(look,CW,CH);drawKnob(c,dev,varNow,i,kv,play,st.frame);
+    showCan("tile"+i,c,Math.round(dx),dy,150,80);
+    if(inh)dashedRect(Math.round(dx)-2,dy-2,154,84,DIM);else frame(Math.round(dx)-1,dy-1,152,82,BLACK);
+    wheelZones.push([dx,dy,dw,dh]);
+    const r=interact("tile"+i,dx,dy,dw,dh);
+    const tip=si!==null?`${k.tip} Drag to lock it for this step only (dashed = lane value). Right click removes the lock.`:`${k.tip} Drag or wheel to change, double click = default.`;
+    if(r.hover||interact("tl"+i,tx,y,tw,22).hover)st.tip=tip;
+    let nv=null;
+    if(r.dragStart)st.dragVal=v;
+    if(r.dragging&&(r.dx||r.dy)){st.dragVal=clamp(st.dragVal+(r.dx-r.dy)/160,0,1);nv=snap(k,st.dragVal)}
+    if(r.wheel){const sv=k.unit.t==="pick"?1/k.unit.l.length:.02;nv=snap(k,clamp(v+Math.sign(r.wheel)*sv,0,1))}
+    if(r.dbl){if(si!==null)l.steps[si].lock[i]=NO_LOCK;else l.knobs[i]=k.def;nv=null}
+    if(r.rclick&&si!==null)l.steps[si].lock[i]=NO_LOCK;
+    if(nv!==null){if(si!==null)l.steps[si].lock[i]=nv;else l.knobs[i]=nv}
+  });
+  y+=TILE_H+12;
+  if(si!==null){rowLabel(x0,y,"?","Condition","When this step fires, like on a classic groovebox: always, only in the fill, never in the fill, every 2nd or 4th cycle, probability.");
+    CONDS.forEach((c,i)=>{if(btn("cond"+i,lx+i*104,y,98,ROW,"",c.label,l.steps[si].cond===i,c.tip).clicked)l.steps[si].cond=i});y+=38}
+  rowLabel(x0,y,"◷","Trigger","How long one trigger lasts and how much randomness each trigger adds.");
+  const sp=SPANS[l.span];
+  let d=stepper("span",lx,y,150,ROW,`${sp} Step${sp===1?"":"s"}`,"Shorter.","Span: how many steps one trigger lasts. Longer gestures, e.g. a stop over one bar.","Longer.");
+  l.span=clamp(l.span+d,0,SPANS.length-1);
+  text(lx+170,y+ROW/2,"lc","Vary",MONO(21),BLACK);
+  let nv=track("vary",lx+226,y,240,ROW,l.vary,Math.round(l.vary*100)+" %",false,"Vary: every trigger rolls the knobs a little and sometimes the variant. Never exactly the same twice.");if(nv!==null)l.vary=nv;
+  text(lx+486,y+ROW/2,"lc","Mix",MONO(21),BLACK);
+  nv=track("lmix",lx+532,y,SEQ_W-532-132,ROW,l.mix,Math.round(l.mix*100)+" %",false,"Mix of this lane.");if(nv!==null)l.mix=nv;
+  y+=38;
+  rowLabel(x0,y,"~","Motion","glitch-repeat style motion after the device: repeat, roll or stretch. Optional.");
+  MOTIONS.forEach((m,i)=>{if(btn("mot"+i,lx+i*84,y,80,ROW,"",m.name,l.motion===i,m.tip).clicked)l.motion=i});
+  d=stepper("mrate",lx+340,y,100,ROW,MOTION_RATES[l.motion_rate],"Longer loops.","Length of the motion loops and grains. With Dice up, the length every trigger rolls around.","Shorter loops.");
+  l.motion_rate=clamp(l.motion_rate+d,0,MOTION_RATES.length-1);
+  {label(lx+450,y+ROW/2,"lc","⚄","",26,BLACK);
+    const dx=lx+476,on=l.motion!==0,T2=E.lanes[li].trig,curR=T2&&on?T2.mr:-1;
+    const c=new Can(look,75,14);drawDice(c,l.motion_rate,l.motion_dice,curR,on);showCan("dice",c,dx,y,150,28);
+    if(on)frame(dx-1,y-1,152,30,BLACK);else dashedRect(dx-2,y-2,154,32,DIM);
+    wheelZones.push([dx,y,150,ROW]);
+    const r=interact("dicei",dx,y,150,ROW);
+    if(r.hover){st.tip=`Dice ${Math.round(l.motion_dice*100)} %: 0 = the loop length stays fixed. Turn it up and every trigger rolls a new length around ${MOTION_RATES[l.motion_rate]}, like a glitch repeater. Bars = probability, red = the length playing now. Drag, wheel, double click = fixed.`;
+      if(r.wheel)l.motion_dice=clamp(l.motion_dice+Math.sign(r.wheel)*.05,0,1)}
+    if(r.dragStart)st.dragVal=l.motion_dice;
+    if(r.dragging&&(r.dx||r.dy)){st.dragVal=clamp(st.dragVal+(r.dx-r.dy)/160,0,1);l.motion_dice=st.dragVal}
+    if(r.dbl)l.motion_dice=0}
+  const mt=["Amount: works once a motion is on.","Amount: how fast the repeats fade.","Amount: how much the roll swells or fades.","Amount: how fast the stretch crawls on."][l.motion];
+  nv=track("mamt",lx+640,y,SEQ_W-640-132,ROW,l.motion_amt,Math.round(l.motion_amt*100)+" %",l.motion===0,mt);if(nv!==null)l.motion_amt=nv;
+  y+=38;
+  if(si!==null)return; // a step shows its condition instead of the lane's fill row
+  rowLabel(x0,y,"▸","Fill","Fill: at the end of every x-th cycle the device plays a variation. With fill on, the lane is dry otherwise.");
+  if(btn("fillon",lx,y,88,ROW,"",l.fill_on?"on":"off",l.fill_on,"Fill mode on: only fills, dry otherwise. Off: steps with the condition fill / !fill still follow the fill cycle.").clicked)l.fill_on=!l.fill_on;
+  const bars=l.len*RATES[l.rate][1]/4,ev=FILL_EVERY[l.fill_every];
+  d=stepper("fevery",lx+96,y,110,ROW,"x"+ev,"More often.",`A fill every x cycles. One cycle of this lane = ${bars.toFixed(2)} bars, x4 at 16 steps = every 4 bars.`,"Less often.");
+  l.fill_every=clamp(l.fill_every+d,0,4);
+  d=stepper("flen",lx+214,y,150,ROW,"last "+FILL_LEN[l.fill_len],"Shorter.","How many steps at the end are the fill.","Longer.");
+  l.fill_len=clamp(l.fill_len+d,0,4);
+  text(lx+384,y+ROW/2,"lc","Wild",MONO(21),BLACK);
+  {const fx=lx+560,fw=x0+SEQ_W-lx-560,c=new Can(look,tr(fw/2),tr(ROW/2));
+    drawFill(c,l,l.on&&E.playing?E.lanes[li].cycle:-1,E.lanes[li].step);showCan("filltl",c,fx,y,c.w*2,c.h*2);frame(fx-1,y-1,c.w*2+2,c.h*2+2,BLACK);
+    if(interact("filltlh",fx,y,fw,ROW).hover)st.tip="Fill timeline: every block is one lane cycle, red = the fill at its end. With fill on, the hollow blocks stay dry."}
+  nv=track("famt",lx+436,y,112,ROW,l.fill_amt,Math.round(l.fill_amt*100)+" %",false,"Wild: how far the fill leaves the pattern. Rises towards the end: shorter loops, more damage, other variants.");if(nv!==null)l.fill_amt=nv;
+}
+function menuCols(){const cols=CATEGORIES.map(c=>[c,PRESETS.filter(p=>p.cat===c).map(p=>p.name)]);if(userPresets.length)cols.push(["User",userPresets.map(p=>p.name)]);return cols}
+function menuBox(){const rows=Math.max(...menuCols().map(c=>c[1].length));return[16,50,1008,40+rows*24+10]}
+function presetBar(){
+  const names=PRESETS.map(p=>p.name).concat(userPresets.map(p=>p.name)),idx=Math.max(0,names.indexOf(presetName)),y=16;
+  text(400,y+14,"lc","Preset",MONO(21),WHITE);
+  let pickName=null;
+  if(btn("pprev",466,y,28,ROW,"","‹",false,"Previous preset.").clicked)pickName=names[(idx+names.length-1)%names.length];
+  const r=interact("pname",500,y,230,ROW);
+  rectF(500,y,230,ROW,r.hover?CTLH:CTL);frame(500,y,230,ROW,BLACK);
+  text(510,y+ROW/2,"lc",presetName,MONO(20),BLACK);text(720,y+ROW/2,"rc","▼",SYM(12),BLACK);
+  if(r.hover)st.tip="Open the preset list.";
+  const wasMenu=st.menu;
+  if(r.clicked)st.menu=!st.menu;
+  if(btn("pnext",736,y,28,ROW,"","›",false,"Next preset.").clicked)pickName=names[(idx+1)%names.length];
+  if(btn("psave",770,y,72,ROW,"▼","save",false,"Saves the current state as a user preset (in the project).").clicked){
+    let n=1;while(names.includes("User "+n))n++;const name="User "+n;
+    userPresets.push({name,pat:clone(pat),wear:P.wear});presetName=name;st.say=[`Saved as "${name}".`,performance.now()]}
+  if(btn("pinit",848,y,72,ROW,"○","init",false,"Clear everything and start over.").clicked)pickName="Init";
+  if(btn("bypass",928,y,96,ROW,"⊙","bypass",P.bypass,"Bypass: passes the audio through.").clicked)P.bypass=!P.bypass;
+  if(wasMenu&&menuRect){
+    const cols=menuCols(),[mx,my,mw,mh]=menuRect,cw=(mw-16)/cols.length;
+    rectF(mx+6,my+6,mw,mh,BLACK);rectF(mx,my,mw,mh,GREY);frame(mx,my,mw,mh,BLACK);
+    cols.forEach(([cat,list],ci)=>{const x=mx+8+ci*cw;
+      text(x+8,my+18,"lc",cat,MONO(19),BLUE);rectF(x+8,my+32,cw-24,1,RULE);
+      list.forEach((name,i)=>{const ry=my+40+i*24,it=interact("menu"+ci+"_"+i,x,ry,cw-8,24,"menu"),on=it.hover||name===presetName;
+        if(on)rectF(x,ry,cw-8,24,RED);text(x+8,ry+12,"lc",name,MONO(20),on?WHITE:BLACK);
+        if(it.clicked)pickName=name})});
+    if(inR(mx,my,mw,mh))st.tip="Presets: single lane or several, effects, rhythms and material to resample.";
+    if(M.pressed&&!inR(mx,my,mw,mh)&&!inR(500,y,230,ROW))st.menu=false}
+  if(pickName)loadPreset(pickName)}
+function loadPreset(name){
+  const f=PRESETS.find(p=>p.name===name),u=userPresets.find(p=>p.name===name);
+  if(f){pat=patternFrom(f);P.wear=f.wear}else if(u){pat=clone(u.pat);P.wear=u.wear}else return;
+  presetName=name;st.lane=0;st.step=null;st.menu=false;resetEngine();onPresetChange()}
+function status(){
+  const y=curH-40;rectF(0,y,W,40,BLUE);rectF(20,y+16,8,8,LRED);
+  const now=performance.now();if(st.say&&now-st.say[1]>2500)st.say=null;
+  let key,kc,msg;
+  if(st.tip){key="?";kc=CYAN;msg=st.tip}
+  else if(st.say){key="»";kc=YELLOW;msg=st.say[0]}
+  else{const lead=Math.min(leadLane(),pat.n-1),l=pat.lanes[lead],dv=DEVS[l.device];key=`[${LANE_NAMES[lead]}]`;kc=YELLOW;
+    const T=E.lanes[lead].trig;
+    if(!E.playing)msg="disc idle. Press play above to start the sequencer.";
+    else if(E.demoDry)msg=dryAB?"reading ok · dry (A/B)":"reading ok · bars 1–2 dry";
+    else if(T){const vn=dv.vars[T.var]||"?",fill=T.fill?" · fill":"",mo=T.motion?` · ${MOTIONS[T.motion].name} ${MOTION_RATES[T.mr]}`:"";msg=T.dev===ERROR?`read error: ${vn}${fill}${mo}`:`${dv.glyph} ${dv.name}: ${vn}${fill}${mo}`}
+    else msg="reading ok"}
+  const kw=text(40,y+20,"lc",key,MONO(22),kc);
+  g.save();g.beginPath();g.rect(0,y,W-16,40);g.clip();
+  let size=22;while(size>15&&measure(msg,MONO(size))>W-56-kw-10)size--;
+  text(40+kw+10,y+20,"lc",msg,MONO(size),WHITE);g.restore()}
+
+
+// =============================================================== disc (100 px, x3, cut off by the window edge)
+const discCan=document.createElement("canvas");discCan.width=100;discCan.height=100;const dctx=discCan.getContext("2d"),dimg=dctx.createImageData(100,100);
+let discAngle=0,discFlash=-99,discIdx=null,discTrig=null;
+function drawDisc(){
+  const N=100,lead=Math.min(leadLane(),pat.n-1),T=E.lanes[lead].trig,act=!!T,dev=pat.lanes[lead].device;
+  const beatA=E.playing?(E.beat-(T?lagOf(T):0))*.5:discAngle+=.002;
+  const a=(((E.playing?beatA:discAngle)%1)+1)%1*TAU;
+  const crush=act&&T.dev===CRUSH?clamp(T.k[0]*.7+T.k[1]*.3,0,1):0;
+  const error=act&&T.dev===ERROR,fill=act&&T.fill,motion=act&&T.motion!==0,prog=act?trigProgress(T):0;
+  // every restart of the read head (skip round, held block, motion loop) tears the rings
+  const lp=act?loopOf(T):{len:0,pos:0,idx:0};
+  if(act){if(T!==discTrig){discTrig=T;discIdx=lp.idx}else if(lp.idx!==discIdx){discIdx=lp.idx;discFlash=st.frame}}else discTrig=null;
+  const tear=act&&st.frame-discFlash<5,tearOff=.18+.1*(((discFlash%7)+7)%7);
+  let wedge=null;if(act&&lp.len>0){const span=clamp(lp.len*.5*TAU,.1,TAU*.92);wedge=[.95-(1-lp.pos)*span,span]}
+  const md=x=>((x%TAU)+TAU)%TAU;
+  const inWedge=phi=>wedge&&md(phi-wedge[0])<wedge[1];
+  const onEdge=(phi,r)=>{if(!wedge)return false;const d0=md(phi-wedge[0]),d1=md(phi-wedge[0]-wedge[1]),e=.035/Math.max(r,.2);return d0<e||d0>TAU-e||d1<e||d1>TAU-e};
+  const blk=1+tr(crush*7),levels=crush>0?16-crush*13:16;const d=dimg.data;d.fill(0);
+  const put=(i,j,c)=>{const o=(j*N+i)*4;d[o]=c[0];d[o+1]=c[1];d[o+2]=c[2];d[o+3]=255};
+  const CW_=[255,255,255],CC=[0x55,0xff,0xff],CR=[0xff,0x55,0x55],CB=[0,0,0];
+  for(let j=0;j<N;j++)for(let i=0;i<N;i++){
+    const si=Math.floor(i/blk)*blk+tr(blk/2),sj=Math.floor(j/blk)*blk+tr(blk/2);
+    const u=(si+.5)/N*2-1,v=(sj+.5)/N*2-1,r=Math.hypot(u,v);if(r>1||r<.13)continue;
+    let phi=Math.atan2(v,u);if(tear&&r>.36&&tr(r*22)%2===0)phi+=tearOff;
+    const rim=r>.965;
+    if(wedge&&r>.36&&((rim&&inWedge(phi))||(r<.965&&onEdge(phi,r)&&(i+j)%2===0))){put(i,j,CR);continue}
+    let on;
+    if(rim||r<.18)on=true;
+    else if(r<.36){const dd=md(phi-a);on=(r>.22&&r<.33&&dd<.3)||(r>.345&&r<.36)}
+    else{const c1=Math.pow(Math.max(Math.cos(2*(phi-a)),0),6),c2=Math.pow(Math.max(Math.cos(2*(phi-a-.7)),0),16);
+      let lum=.06+.8*c1+.35*c2+(r-.36)*.2;lum=Math.floor(lum*levels)/levels;
+      const ghost=motion&&fract(r*14-prog*6+100)<.12;on=lum>(BAYER[j&3][i&3]+.5)/16||ghost}
+    if(on)put(i,j,rim&&fill&&tr(st.frame/4)%2===0?CR:(r>.36&&r<.965)?CW_:CC)}
+  if(error){const rr=rng(0xD15C);for(let s5=0;s5<5;s5++){const a0=rr.f()*TAU,a1=a0+.6+rr.f()*1.4,r0=.4+rr.f()*.5;
+    for(let s=0;s<60;s++){const t=s/59,ang=a0+(a1-a0)*t+a,rr2=r0+(t-.5)*.25,x=tr(N/2+Math.cos(ang)*rr2*N/2),y=tr(N/2+Math.sin(ang)*rr2*N/2);if(x>=0&&y>=0&&x<N&&y<N)put(x,y,CB)}}}
+  if(act&&dev===SCRATCH){const hx=N/2+Math.cos(.42)*N*.4,hy=N/2+Math.sin(.42)*N*.4;
+    for(let j=0;j<N;j++)for(let i=0;i<N;i++){const dd=Math.hypot(i-hx,j-hy);if(dd<6.5)put(i,j,dd>5.3?CW_:CB)}}
+  if(tear)for(let s=0;s<24;s+=2){const rr=.4+s*.022,x=tr(N/2+Math.cos(.95)*N*rr/2),y=tr(N/2+Math.sin(.95)*N*rr/2);if(x<N&&y<N)put(x,y,CR)}
+  const lr=error?.4+.5*Math.abs(Math.sin(st.frame*.37)):.66,blink=act&&dev===SKIP&&fract(prog*16)<.5;
+  const dx=Math.round(N/2+Math.cos(.95)*N*lr/2),dy=Math.round(N/2+Math.sin(.95)*N*lr/2);
+  if(!blink)for(const[ox,oy]of[[0,0],[1,0],[0,1],[1,1]])if(dy+oy<N&&dx+ox<N)put(dx+ox,dy+oy,CR);
+  dctx.putImageData(dimg,0,0);g.imageSmoothingEnabled=false;g.drawImage(discCan,110-150,4-150,300,300)}
+
+// =============================================================== demo player: plays the demo of the current preset
+const audio=new Audio();audio.loop=true;audio.preload="none";
+const $=id=>document.getElementById(id);
+let playing=false,dryAB=false;
+const demoFor=()=>presetName==="Init"||!PRESETS.some(p=>p.name===presetName)?null:slug(presetName);
+function setPlayBtn(){$("play").setAttribute("aria-pressed",playing?"true":"false");$("play").querySelector(".ic").textContent=playing?"■":"▶";
+  $("dry").setAttribute("aria-pressed",dryAB?"true":"false")}
+function srcFor(){const s=demoFor();return s?"demos/"+(dryAB?"dry":s)+".mp3":null}
+function say(t){$("what").textContent=t}
+function describe(){const s=demoFor();if(!s)return say(presetName==="Init"?"Init has no demo, pick a preset in the window":"no demo for user presets");
+  say(dryAB?"dry signal, without dvd.step":`${presetName} · 120 BPM`)}
+function startAudio(keep){const src=srcFor();if(!src){stopAudio();describe();return}
+  const t=keep?audio.currentTime:0;audio.src=src;
+  const go=()=>{try{audio.currentTime=t}catch(_){}};if(t>0)audio.addEventListener("loadedmetadata",go,{once:true});
+  audio.play().then(()=>{playing=true;E.playing=true;resetEngine();setPlayBtn();describe()}).catch(()=>{stopAudio();say("playback blocked, tap play again")})}
+function stopAudio(){audio.pause();playing=false;E.playing=false;resetEngine();setPlayBtn()}
+$("play").onclick=()=>{if(playing){stopAudio();say("stopped")}else startAudio(false)};
+$("dry").onclick=()=>{dryAB=!dryAB;setPlayBtn();if(playing)startAudio(true);else describe()};
+function onPresetChange(){if(playing)startAudio(true);else describe()}
+let lastT=0;
+function tick(){
+  if(playing){const t=audio.currentTime||0;if(t+.05<lastT)resetEngine();lastT=t;
+    const beat=t*2;E.demoDry=dryAB||beat<8;engine(beat);
+    const dur=audio.duration||16;$("prog").style.width=(t/dur*100)+"%";
+    $("time").textContent=`bar ${Math.floor(beat/4)+1}.${Math.floor(beat%4)+1}`}
+  else engine(0);
+  draw()}
+describe();requestAnimationFrame(tick);
+</script>

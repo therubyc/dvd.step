@@ -1,0 +1,16 @@
+/target
+/xtask/target
+/dist
+*.zip
+*.vst3
+*.clap
+*.wav
+*.mp3
+*.flac
+/demos
+/out
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
