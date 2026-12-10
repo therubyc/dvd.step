@@ -1,6 +1,6 @@
 [package]
 name = "dvd_step"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Step-sequenced read-error effect with a spinning 1-bit disc"

@@ -107,20 +107,31 @@ where
             move |egui_ctx, queue, state| {
                 let setter = ParamSetter::new(context.as_ref());
 
-                // If the window was requested to resize
-                if let Some(new_size) = egui_state.requested_size.swap(None) {
-                    // Ask the plugin host to resize to self.size()
+                // If the window was requested to resize.
+                // dvd.step fix: upstream took the request out (`swap(None)`) *before* asking the
+                // host, so `Editor::size()` already reported the old size again while the host
+                // asked for it, and the host was told to keep the old size. The window then only
+                // had the right size after closing and reopening it. Now the new size is stored
+                // first, and put back if the host says no.
+                if let Some(new_size) = egui_state.requested_size.load() {
+                    let old_size = egui_state.size.load();
+                    egui_state.size.store(new_size);
                     if context.request_resize() {
-                        // Resize the content of egui window
-                        queue.resize(PhySize::new(new_size.0, new_size.1));
+                        // Resize the content of egui window. The queue wants physical pixels,
+                        // the requested size is logical.
+                        let scale = egui_ctx.native_pixels_per_point().unwrap_or(1.0);
+                        queue.resize(PhySize::new(
+                            (new_size.0 as f32 * scale).round() as u32,
+                            (new_size.1 as f32 * scale).round() as u32,
+                        ));
                         egui_ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
                             new_size.0 as f32,
                             new_size.1 as f32,
                         )));
-
-                        // Update the state
-                        egui_state.size.store(new_size);
+                    } else {
+                        egui_state.size.store(old_size);
                     }
+                    egui_state.requested_size.store(None);
                 }
 
                 // For now, just always redraw. Most plugin GUIs have meters, and those almost always
