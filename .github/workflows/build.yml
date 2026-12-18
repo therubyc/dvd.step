@@ -1,0 +1,38 @@
+name: Build dvd.step
+
+# Windows x64 VST3 + CLAP zip, downloadable under Actions > this run > Artifacts.
+# Used by the VST3 Installer app (needs a Windows artifact whose name contains "windows").
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "ci/**"]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Bundle VST3 + CLAP
+        run: cargo xtask bundle dvd_step --release
+      - name: Package
+        shell: bash
+        run: |
+          V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          N="dvd.step-$V-windows"
+          mkdir -p "pkg/$N"
+          cp -r target/bundled/dvd.step.vst3 target/bundled/dvd.step.clap README.md LICENSE "pkg/$N/"
+          echo "NAME=$N" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: pkg/
+          if-no-files-found: error
