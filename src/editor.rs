@@ -148,10 +148,13 @@ pub fn create(params: Arc<DvdParams>, vis: Arc<Vis>) -> Option<Box<dyn Editor>> 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(BLUE))
                 .show(ctx, |ui| draw(ui, ctx, setter, &params, &vis, st));
-            // follow the number of lanes: ask the host once per change
-            if st.want_h != st.asked_h {
+            // follow the number of lanes: ask the host on every change, and ask again about
+            // once a second while the window still has the wrong size (a host can say no,
+            // e.g. while it is still opening the window)
+            let size_wrong = params.editor_state.size() != (WIDTH, st.want_h);
+            if st.want_h != st.asked_h || (size_wrong && st.frame % 60 == 0) {
                 st.asked_h = st.want_h;
-                if params.editor_state.size().1 != st.want_h {
+                if size_wrong {
                     params.editor_state.set_requested_size((WIDTH, st.want_h));
                 }
             }
