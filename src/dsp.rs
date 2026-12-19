@@ -59,13 +59,17 @@ fn fade_out(ph: f32, k: f32) -> f32 {
 fn tri(x: f32) -> f32 {
     1.0 - (2.0 * x.rem_euclid(1.0) - 1.0).abs()
 }
+/// Bit reduction as a smooth staircase: x - sin(2πxQ)/(2πQ). The steps are there (and the
+/// harmonics they make), but without the hard edges: no hiss, no buzz on quiet tails, and a
+/// signal smaller than one step fades out instead of chattering between two values.
 #[inline]
 fn quant(x: f32, bits: f32) -> f32 {
     if bits >= 15.9 {
         return x;
     }
     let q = 2f32.powf(bits - 1.0);
-    (x * q).round() / q
+    let w = std::f32::consts::TAU * q;
+    x - (w * x).sin() / w
 }
 #[inline]
 fn lp1(s: &mut f32, x: f32, a: f32) -> f32 {
@@ -114,8 +118,8 @@ struct Trig {
     fill: bool,
     rng: Rng,
     // device state
+    cr: CrushState,
     lp: [f32; 2],
-    lp2: [f32; 2],
     held: [f32; 2],
     held_prev: [f32; 2],
     acc: f32,
@@ -124,7 +128,6 @@ struct Trig {
     spd_t: f32,
     count: u32,
     burst: u32,
-    err: [f32; 2],
     level: f32,
     gate: f32,
     // motion
@@ -159,8 +162,8 @@ impl Trig {
             r: [0.5; 8],
             fill: false,
             rng: Rng::new(1),
+            cr: CrushState::default(),
             lp: [0.0; 2],
-            lp2: [0.0; 2],
             held: [0.0; 2],
             held_prev: [0.0; 2],
             acc: 0.0,
@@ -169,7 +172,6 @@ impl Trig {
             spd_t: 1.0,
             count: 0,
             burst: 0,
-            err: [0.0; 2],
             level: 0.0,
             gate: 1.0,
             motion: Motion::Off,
@@ -215,6 +217,7 @@ pub struct Stage {
     prev: Trig,
     xf: u32,
     xf_len: u32,
+    xf_lin: bool,
     env: f32,
     last_n: i64,
     seen_jumps: u32,
@@ -233,6 +236,7 @@ impl Stage {
             prev: Trig::idle(),
             xf: 0,
             xf_len: 1,
+            xf_lin: false,
             env: 0.0,
             last_n: i64::MIN,
             seen_jumps: 0,
@@ -275,20 +279,28 @@ impl Stage {
             self.rings.wet[(w & MASK) as usize] = x;
         }
         if self.xf > 0 {
-            let p = if self.prev.active {
-                let d = render_dev(&mut self.prev, &self.rings, w, g.sr, spb, x);
-                let o = render_motion(&mut self.prev, &self.rings, w, d);
-                self.prev.age += 1;
-                if self.prev.age >= self.prev.len {
-                    self.prev.active = false;
-                }
-                o
-            } else {
-                x
-            };
+            // crush is a running converter: it keeps sounding through the crossfade
+            let p =
+                if self.prev.active || self.prev.dev == Device::Crush && self.prev.n0 != i64::MIN {
+                    let d = render_dev(&mut self.prev, &self.rings, w, g.sr, spb, x);
+                    let o = render_motion(&mut self.prev, &self.rings, w, d);
+                    self.prev.age += 1;
+                    if self.prev.age >= self.prev.len {
+                        self.prev.active = false;
+                    }
+                    o
+                } else {
+                    x
+                };
             let t = self.xf as f32 / self.xf_len as f32;
-            let a = (t * std::f32::consts::FRAC_PI_2).sin();
-            let b = (t * std::f32::consts::FRAC_PI_2).cos();
+            let (a, b) = if self.xf_lin {
+                (t, 1.0 - t)
+            } else {
+                (
+                    (t * std::f32::consts::FRAC_PI_2).sin(),
+                    (t * std::f32::consts::FRAC_PI_2).cos(),
+                )
+            };
             y = [p[0] * a + y[0] * b, p[1] * a + y[1] * b];
             self.xf -= 1;
         }
@@ -395,7 +407,12 @@ impl Stage {
             let push = spec.wear * (g.wear + inten * 1.2);
             k[i] = (base + jitter + push).clamp(0.0, 1.0);
         }
-        let len_s = ((span as f64) * step_beats * f64::from(spb)).max(64.0) as u32;
+        // +1: the trigger must still run when the next step starts, or the lane drops to dry
+        // for one sample at every step boundary (a click)
+        let len_s = ((span as f64) * step_beats * f64::from(spb))
+            .max(64.0)
+            .ceil() as u32
+            + 1;
         // the loop length: fixed, or rolled from the dice distribution (latched per trigger)
         let mut mr = lane.motion_rate as usize;
         if lane.motion_dice > 0.01 {
@@ -438,6 +455,22 @@ impl Stage {
             spd_t: 1.0,
             ..Trig::idle()
         };
+        let mut t = t;
+        let ended = self.cur.t0 + u64::from(self.cur.len);
+        let recent = self.cur.active || self.w.saturating_sub(ended) < 512;
+        if recent
+            && self.cur.n0 != i64::MIN
+            && self.cur.dev == Device::Crush
+            && dev == Device::Crush
+        {
+            // the converter keeps running across triggers: no filter restarting from zero
+            t.cr = self.cur.cr;
+            t.cr.drop_n = 0;
+            t.cr.drop_t = 1.0;
+        }
+        // same converter on both sides = correlated signals: a linear crossfade keeps the level,
+        // an equal-power one would bump it by 3 dB on every step
+        self.xf_lin = dev == Device::Crush && self.cur.dev == Device::Crush;
         if self.cur.active {
             self.prev = self.cur;
             self.xf_len = (XFADE_MS * 0.001 * g.sr) as u32;
@@ -784,8 +817,81 @@ fn spin(t: &mut Trig, rg: &Rings, w: u64, sr: f32) -> [f32; 2] {
     o
 }
 
+/// Biquad state (one channel) and coefficients.
+#[derive(Clone, Copy, Default)]
+struct Bq {
+    z1: f32,
+    z2: f32,
+}
+#[derive(Clone, Copy, Default)]
+struct BqC {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+impl BqC {
+    fn lp(fc: f32, q: f32, sr: f32) -> Self {
+        let w = std::f32::consts::TAU * fc.clamp(20.0, sr * 0.45) / sr;
+        let (sn, cs) = w.sin_cos();
+        let al = sn / (2.0 * q);
+        let a0 = 1.0 + al;
+        BqC {
+            b0: (1.0 - cs) * 0.5 / a0,
+            b1: (1.0 - cs) / a0,
+            b2: (1.0 - cs) * 0.5 / a0,
+            a1: -2.0 * cs / a0,
+            a2: (1.0 - al) / a0,
+        }
+    }
+}
+#[inline]
+fn bq(s: &mut Bq, c: &BqC, x: f32) -> f32 {
+    let y = c.b0 * x + s.z1;
+    s.z1 = c.b1 * x - c.a1 * y + s.z2;
+    s.z2 = c.b2 * x - c.a2 * y;
+    y
+}
+/// Puts a low-pass biquad into its steady state for a constant input `x`.
+fn settle(s: &mut Bq, c: &BqC, x: f32) {
+    s.z1 = x * (1.0 - c.b0);
+    s.z2 = x * (c.b2 - c.a2);
+}
+/// 4-pole Butterworth low-pass as two biquads.
+const BW4: [f32; 2] = [0.541_196, 1.306_563];
+
+/// The converter of the crush device. It is carried from trigger to trigger, so the
+/// filters never restart from zero.
+#[derive(Clone, Copy, Default)]
+struct CrushState {
+    live: bool,
+    pre: [[Bq; 2]; 2],
+    post: [[Bq; 2]; 2],
+    cpre: [BqC; 2],
+    cpost: [BqC; 2],
+    held: [f32; 2],
+    prev: [f32; 2],
+    acc: f32,
+    cnt: u32,
+    /// signal envelope (fuzz dynamics, crackle level)
+    env: f32,
+    /// dropout: samples left, smoothed gain, target gain
+    drop_n: u32,
+    drop_g: f32,
+    drop_t: f32,
+    /// sag: the converter clock droops for a moment (samples left, smoothed and target factor)
+    sag_n: u32,
+    sag: f32,
+    sag_t: f32,
+    crk: [Bq; 2],
+    ccrk: BqC,
+}
+
+/// crush: an old converter. Anti-aliasing and output filters like real hardware, bits as a
+/// smooth staircase, glitches as analog dropouts instead of digital bit errors.
 fn crush(t: &mut Trig, sr: f32, x: [f32; 2]) -> [f32; 2] {
-    let ph = t.age as f32 / t.len as f32;
+    let ph = (t.age as f32 / t.len as f32).min(1.0);
     let sweep = (t.k[5] - 0.5) * 2.0;
     let rate_k = (t.k[0] + sweep * ph * 0.6).clamp(0.0, 1.0);
     let mut rate = crush_rate(rate_k);
@@ -794,76 +900,131 @@ fn crush(t: &mut Trig, sr: f32, x: [f32; 2]) -> [f32; 2] {
     let drive = t.k[3];
     let glitch = t.k[4];
     t.crush = rate_k.max(t.k[1]);
-    let dg = 1.0 + drive * 5.0;
-    let xin = [
-        (x[0] * dg).tanh() / dg.sqrt(),
-        (x[1] * dg).tanh() / dg.sqrt(),
-    ];
     if t.var == 0 {
-        bits = bits.min(12.0);
+        bits = bits.max(4.0).min(12.0);
         rate = rate.min(26040.0);
     }
-    // new sample from the converter?
-    t.acc += rate / sr;
-    let fresh = t.acc >= 1.0;
-    if fresh {
-        t.acc -= t.acc.floor();
-        t.held_prev = t.held;
-        if t.burst > 0 {
-            t.burst -= 1;
-        } else {
-            t.held = xin;
-            if t.var == 2 || glitch > 0.0 {
-                let pg = glitch * if t.var == 2 { 1.0 } else { 0.25 };
-                // C2 burst: the converter keeps the old value
-                if t.rng.f32() < pg * 0.004 {
-                    t.burst = 2 + t.rng.below(40);
+    let c = &mut t.cr;
+    if !c.live {
+        c.live = true;
+        c.drop_g = 1.0;
+        c.drop_t = 1.0;
+        c.sag = 1.0;
+        c.sag_t = 1.0;
+        c.held = x;
+        c.prev = x;
+        c.ccrk = BqC::lp(2500.0, 0.7, sr);
+        c.cnt = 0;
+        c.env = x[0].abs().max(x[1].abs());
+    }
+    let fresh_state = c.cnt == 0 && t.age == 0 && c.pre[0][0].z1 == 0.0 && c.post[0][0].z1 == 0.0;
+
+    // analog glitches: dropouts (all variants, few) and clock sag + crackle (worn)
+    let worn = t.var == 2;
+    if c.drop_n > 0 {
+        c.drop_n -= 1;
+        if c.drop_n == 0 {
+            c.drop_t = 1.0;
+        }
+    } else if glitch > 0.01 {
+        let per_s = glitch * if worn { 2.5 } else { 0.5 };
+        if t.rng.f32() < per_s / sr {
+            c.drop_n = ((0.02 + 0.07 * t.rng.f32()) * sr) as u32;
+            c.drop_t = 0.08 + 0.3 * t.rng.f32();
+        }
+    }
+    if c.sag_n > 0 {
+        c.sag_n -= 1;
+        if c.sag_n == 0 {
+            c.sag_t = 1.0;
+        }
+    } else if worn && glitch > 0.01 && t.rng.f32() < glitch * 1.2 / sr {
+        c.sag_n = ((0.04 + 0.12 * t.rng.f32()) * sr) as u32;
+        c.sag_t = 0.2 + 0.3 * t.rng.f32();
+    }
+    c.drop_g += (c.drop_t - c.drop_g) * (1.0 / (0.004 * sr));
+    c.sag += (c.sag_t - c.sag) * (1.0 / (0.025 * sr));
+    rate *= c.sag;
+
+    // filters follow the clock (updated every 16 samples)
+    let tone_hz = if t.var == 0 {
+        1500.0 * 2f32.powf(tone * 4.0)
+    } else {
+        2200.0 * 2f32.powf(tone * 4.2)
+    };
+    if c.cnt == 0 {
+        // 12-bit lets a little aliasing through (the grit of an old sampler), the rest is clean
+        let pre_hz = rate * if t.var == 0 { 0.6 } else { 0.45 };
+        // fuzz edges are rounded off like a tone stack, not left as a digital square
+        let post_hz = (rate * 0.45).min(if t.var == 3 { tone_hz * 0.4 } else { tone_hz });
+        for i in 0..2 {
+            c.cpre[i] = BqC::lp(pre_hz, BW4[i], sr);
+            c.cpost[i] = BqC::lp(post_hz, BW4[i], sr);
+        }
+        if fresh_state {
+            // start the filters settled on the current input, not from zero
+            let dg = 1.0 + drive * 5.0;
+            for ch in 0..2 {
+                let v = (x[ch] * dg).tanh() / dg.sqrt();
+                for i in 0..2 {
+                    settle(&mut c.pre[i][ch], &c.cpre[i], v);
+                    settle(&mut c.post[i][ch], &c.cpost[i], v);
                 }
+                c.held[ch] = v;
+                c.prev[ch] = v;
             }
         }
     }
+    c.cnt = (c.cnt + 1) & 15;
+
+    let dg = 1.0 + drive * 5.0;
+    let mut pre = [0.0; 2];
+    for ch in 0..2 {
+        let v = (x[ch] * dg).tanh() / dg.sqrt();
+        let v = bq(&mut c.pre[0][ch], &c.cpre[0], v);
+        pre[ch] = bq(&mut c.pre[1][ch], &c.cpre[1], v);
+    }
+    let lvl = pre[0].abs().max(pre[1].abs());
+    let ea = if lvl > c.env { 0.001 } else { 0.06 };
+    c.env += (lvl - c.env) * (1.0 / (ea * sr)).min(1.0);
+
+    // new sample from the converter?
+    c.acc += (rate / sr).min(1.0);
+    if c.acc >= 1.0 {
+        c.acc -= c.acc.floor();
+        c.prev = c.held;
+        for ch in 0..2 {
+            let h = if t.var == 3 {
+                // fuzz: an analog comparator riding on the envelope, so dynamics survive
+                let e = c.env + 1e-4;
+                (3.5 * pre[ch] / (e + 0.02)).tanh() * e * 0.95
+            } else {
+                pre[ch]
+            };
+            c.held[ch] = quant(h, bits);
+        }
+    }
+
     let mut o = [0.0; 2];
     for ch in 0..2 {
-        let h = match t.var {
-            1 => t.held_prev[ch] + (t.held[ch] - t.held_prev[ch]) * t.acc.min(1.0),
-            _ => t.held[ch],
-        };
-        let mut v = match t.var {
-            3 => {
-                // 1-bit with noise shaping and an envelope, so dynamics survive
-                t.level += (h.abs() - t.level) * 0.001;
-                let lvl = t.level * 1.6 + 1e-4;
-                let q = if h + t.err[ch] > 0.0 { lvl } else { -lvl };
-                t.err[ch] += h - q;
-                t.err[ch] = t.err[ch].clamp(-2.0, 2.0);
-                q
-            }
-            1 => {
-                let d = (t.rng.f32() - t.rng.f32()) / 2f32.powf(bits - 1.0);
-                quant(h + d, bits)
-            }
-            _ => quant(h, bits),
-        };
-        // bit errors on fresh samples
-        if fresh && (t.var == 2 || glitch > 0.05) {
-            let pf = glitch * if t.var == 2 { 0.08 } else { 0.01 };
-            if t.rng.f32() < pf {
-                let bit = 1 + t.rng.below(4);
-                let iv = (v * 32767.0) as i32 ^ (1 << (15 - bit));
-                v = iv as f32 / 32767.0;
-                t.held[ch] = v;
-            }
-        }
-        // 12-bit: dark like an old sampler output stage; the others stay open so the aliasing sparkles
-        let hz = if t.var == 0 {
-            1500.0 * 2f32.powf(tone * 4.0)
+        // decim reads between samples (linear), the others hold like a sampler
+        let h = if t.var == 1 {
+            c.prev[ch] + (c.held[ch] - c.prev[ch]) * c.acc
         } else {
-            2200.0 * 2f32.powf(tone * 4.2)
+            c.held[ch]
         };
-        let c = coef(hz, sr);
-        let v1 = lp1(&mut t.lp[ch], v, c);
-        let v2 = lp1(&mut t.lp2[ch], v1, c);
-        o[ch] = if tone > 0.97 && t.var != 0 { v } else { v2 };
+        let v = bq(&mut c.post[0][ch], &c.cpost[0], h);
+        let mut v = bq(&mut c.post[1][ch], &c.cpost[1], v);
+        if worn {
+            // dust: soft, filtered ticks that only appear with signal
+            let imp = if glitch > 0.01 && t.rng.f32() < glitch * 0.0004 {
+                (t.rng.f32() - 0.5) * 0.5 * c.env
+            } else {
+                0.0
+            };
+            v += bq(&mut c.crk[ch], &c.ccrk, imp);
+        }
+        o[ch] = v * c.drop_g;
     }
     o
 }
@@ -1104,6 +1265,17 @@ impl Engine {
             }
         }
         y
+    }
+
+    /// Transport stopped: no steps, no triggers, the input passes through. The rings keep
+    /// recording so the first trigger after play has fresh audio.
+    pub fn idle(&mut self, x: [f32; 2]) {
+        for st in self.stages.iter_mut() {
+            st.w += 1;
+            st.rings.inp[(st.w & MASK) as usize] = x;
+            st.rings.wet[(st.w & MASK) as usize] = x;
+            st.vis.active = false;
+        }
     }
 
     /// The lane the disc follows: the last one with a running trigger, else lane A.

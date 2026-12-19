@@ -53,7 +53,7 @@ glitch repeaters for the way it plays.
 | ↻ | skip | a CD player losing the track: jumps one disc revolution (120-290 ms, not on the grid), mutes while it seeks | skip, jump, lock, stuck | Radius, Sync, Gap, Copy, Tracks, Drift |
 | ◀ | scratch | turntable, DJ CD player jog wheel | baby, chirp, transform, tear | Depth, Cycles, Curve, Cut, Frames, Tone |
 | ◎ | spin | drive losing speed, portable CD player with a flat battery | stop, start, brake, wobble | Time, Curve, Steps, Stutter, Crush, Floor |
-| ▦ | crush | old 12-bit sampler, smooth sample rate reduction, bit errors | 12-bit, decim, broken, 1-bit | Rate, Bits, Tone, Drive, Glitch, Sweep |
+| ▦ | crush | old 12-bit sampler, smooth sample rate reduction, worn converter, fuzz (no digital clicks) | 12-bit, decim, worn, fuzz | Rate, Bits, Tone, Drive, Glitch, Sweep |
 | ⚠ | error | CD error concealment | hold, seek, jump, smear | Length, Block, Dark, Bursts, Rejoin, Range |
 
 How it stays musical (borrowed from glitch repeaters): every trigger captures fresh audio from its own start,

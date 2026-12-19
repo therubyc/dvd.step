@@ -168,7 +168,7 @@ const CRUSH_K: [Knob; NK] = [
         0.45,
         Unit::Rate,
         0.3,
-        "Rate: sample rate, 44.1 kHz down to 2 kHz. No anti-aliasing.",
+        "Rate: sample rate, 44.1 kHz down to 2 kHz, with real converter filters.",
     ),
     k(
         "Bits",
@@ -196,7 +196,7 @@ const CRUSH_K: [Knob; NK] = [
         0.1,
         Unit::Pct,
         0.5,
-        "Glitch: bit errors and C2 bursts, like a scratched CD.",
+        "Glitch: analog dropouts (worn: also clock sag and dust). No digital clicks.",
     ),
     k(
         "Sweep",
@@ -289,7 +289,7 @@ impl Device {
             Device::Skip => "CD player skips · the laser loses the track",
             Device::Scratch => "Turntable · DJ CD player jog wheel",
             Device::Spin => "Drive slows down · portable CD player, battery dying",
-            Device::Crush => "12-bit sampler · sample rate reduction · bit errors",
+            Device::Crush => "12-bit sampler · sample rate reduction · worn converter · fuzz",
             Device::Error => "Error correction · concealment",
         }
     }
@@ -298,7 +298,7 @@ impl Device {
             Device::Skip => "skip: the laser loses the track and jumps back one revolution, with the player's short mute.",
             Device::Scratch => "scratch: a hand on the disc. Back and forth, with crossfader and a digital jog wheel.",
             Device::Spin => "spin: the drive loses speed, digitally: in steps, with the buffer running dry.",
-            Device::Crush => "crush: converters from the 80s. Sample rate, bits, bit errors.",
+            Device::Crush => "crush: converters from the 80s. Sample rate, bits, analog wear.",
             Device::Error => "error: the disc can't read and hides it: hold, seek, jump, interpolate.",
         }
     }
@@ -307,7 +307,7 @@ impl Device {
             Device::Skip => ["skip", "jump", "lock", "stuck"],
             Device::Scratch => ["baby", "chirp", "transform", "tear"],
             Device::Spin => ["stop", "start", "brake", "wobble"],
-            Device::Crush => ["12-bit", "decim", "broken", "1-bit"],
+            Device::Crush => ["12-bit", "decim", "worn", "fuzz"],
             Device::Error => ["hold", "seek", "jump", "smear"],
         }
     }
@@ -325,10 +325,10 @@ impl Device {
             (Device::Spin, 1) => "start: the disc spins up from standstill.",
             (Device::Spin, 2) => "brake: brakes and spins up again.",
             (Device::Spin, 3) => "wobble: the motor can't find its speed.",
-            (Device::Crush, 0) => "12-bit: 12 bit, dark filter, no anti-aliasing.",
-            (Device::Crush, 1) => "decim: smooth sample rate reduction, airy.",
-            (Device::Crush, 2) => "broken: bit errors and C2 bursts.",
-            (Device::Crush, 3) => "1-bit: one bit, with noise shaping. Fuzz.",
+            (Device::Crush, 0) => "12-bit: an old sampler. 12 bit at most, a little aliasing grit, dark output filter.",
+            (Device::Crush, 1) => "decim: smooth sample rate reduction, clean filters, airy.",
+            (Device::Crush, 2) => "worn: a tired converter. Dropouts, the clock sags for a moment, soft dust.",
+            (Device::Crush, 3) => "fuzz: an analog comparator, square but warm, follows the dynamics.",
             (Device::Error, 0) => "hold: the last good block is held and gets darker.",
             (Device::Error, 1) => "seek: gone, then the disc spins up again.",
             (Device::Error, 2) => "jump: reads on from another place in the bar.",
