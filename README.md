@@ -11,39 +11,46 @@ glitch repeaters for the way it plays.
 
 ## Using it
 
-- Start with **one lane**. **+ lane** in the Chain card adds a second and third, in series (A → B → C).
-- Each lane is **one device**. Each device has **four variants** and six knobs.
-- **whole**: every step triggers the device. **steps**: only set steps do.
-- **Steps**: click an empty step to set it (with the lane variant), drag to paint, right click to clear,
-  mouse wheel to change the variant. Click a set step to edit it:
-  - its **variant** (or **?** = a different one on every trigger),
-  - its **condition**: always, fill, !fill, 1:2, 1:4, 75 / 50 / 25 %,
-  - **locks**: move a knob and it only changes for this step (dashed = lane value, right click = back).
-- **Trigger**: **Span** = how many steps one trigger lasts. **Vary** = every trigger rolls its knobs a
-  little and sometimes the variant, so nothing plays exactly the same twice.
-- **Motion** (optional, any device): **repeat**, **roll** or **stretch** after the device, glitch-repeat style,
-  with its own loop length (1/4 … 1/64, triplets included). **Dice ⚄** next to it: at 0 the length stays
-  fixed; turn it up and every trigger rolls a new length from a distribution around the set one, like
-  a glitch repeater. The little display shows the odds, red is the length playing now.
-- **Fill**: **x1 … x16** = every how many lane cycles is a fill (16 steps of 1/16 = 1 bar, so x4 = every
-  4 bars), **last n** = how many steps at the end. **Fill on**: the lane stays dry and only plays the fill.
-  **Wild** = how far the fill leaves the pattern; it rises towards the end (shorter loops, more damage,
-  other variants). With fill off, steps with the condition fill / !fill still follow the fill cycle.
-- **Wear** (Disc card) pushes every device from clean to scratched. Automate it.
+The window reads top to bottom: **Master** (global), **Lanes** (when something happens),
+the **device panel** (what happens). Every value lives in exactly one place.
+
+- **Master**: Wear (pushes every device from a clean to a scratched disc, automate it),
+  Seed + **new take**, Mix, Out, Bypass.
+- **Lanes**: start with one, **+ lane** adds a second and third, in series (A → B → C).
+  Each lane head shows its device: click it to show the lane below, **▼** picks another device.
+  - **every / set / fill**: every step fires the device, only the steps you set fire, or the lane stays
+    dry and only plays a fill (settings in the Fill box).
+  - **Length × rate**: drag up/down, scroll, click = up, right click = down.
+    Different lengths make polyrhythms.
+  - **mix**: how much of this lane plays into the next one.
+  - **⊘** mute, **⚄** generate steps, **✕** clear, **⋯** move the lane up/down (the order changes the
+    sound) or remove it.
+  - **Steps**: click an empty step to set it (with the lane variant), drag to paint, right click to clear,
+    mouse wheel to change the variant. Click a set step to edit that step.
+- **Device panel**: the variant row, six knob displays and three boxes that never move:
+  - **Trigger**: Span (how many steps one trigger lasts), Vary (every trigger rolls its knobs a little and
+    sometimes the variant), When (the condition of a step: always, fill, !fill, 1:2, 1:4, 75 / 50 / 25 %).
+  - **Motion** (optional, any device): **repeat**, **roll** or **stretch** after the device, with its own
+    loop length (1/4 … 1/64, triplets included). **Spread ⚄**: at 0 the length stays fixed; turn it up and
+    every trigger rolls a new length around the set one. The display shows the odds, red = playing now.
+  - **Fill**: every **x1 … x16** lane cycles, the **last n** steps. **Wild** = how far the fill leaves the
+    pattern. The timeline shows one block per lane cycle, the fill in red. Steps with the condition
+    fill / !fill follow this cycle in every mode.
+- **Editing one step**: click a set step. The panel gets a red frame and says **step A·05**. Move a knob
+  and it only changes for this step (dashed = lane value, red corner = locked, right click = back).
+  The boxes that belong to the whole lane are veiled; click them, **lane** or press Esc to go back.
 - **Seed**: randomness depends on the song position and the seed, so the same bar plays the same way
-  every time. Change the seed for another take.
+  every time. **new take** rolls another seed.
 - The disc follows the lead device: skip jumps back, scratch rocks (a thumb sits on the disc), spin slows
   down, error freezes and scratches, crush pixelates, a fill flashes the rim, a motion leaves rings.
   The segment being looped shows as a red wedge under the laser, and every jump of the read head
-  (a skip round, a held block, a motion loop restarting) tears the data rings for a moment.
-- Every knob is a little display that draws what it does (the disc radius, the hand movement,
-  the speed curve, the bit grid ...). Drag it, use the mouse wheel, double click for the default.
-  The ◫ button switches the displays between dither (light, matching the window), plot and phosphor.
-- The Fill row has a timeline: one block per lane cycle, the fill in red.
+  tears the data rings for a moment.
+- Every knob is a little display that draws what it does. Drag it, use the mouse wheel, double click for
+  the default. **◫** (top right) switches the displays between dither, plot and phosphor.
 - Hover anything: the bottom line explains it.
 - **Presets**: 40 factory presets in five groups: Single · Effect, Single · Rhythm, Multi · Poly
   (polyrhythms across lanes), Multi · Effect, Generate (sources to take apart: buzzes, grains, frame choirs).
-- The window grows with the lanes (682 / 762 / 842 px). If the host refuses the resize, the
+- The window grows with the lanes (746 / 826 / 874 px). If the host refuses the resize, the
   content zooms to fit instead.
 
 ## Devices
@@ -92,6 +99,7 @@ when published next to a `demos/` folder (`examples/render.rs` writes them).
 - `src/display.rs`: the knob displays, drawn pixel-native into small palette canvases
   (Bresenham lines, Bayer dither) and scaled ×2 without smoothing.
 - `src/editor.rs`: the window, drawn with the egui painter. Colours are the constants at the top,
+  `lanes` / `lane` draw the sequencer, `panel` the device panel, `popup` / `dragnum` the small widgets,
   `draw_disc` is the disc.
 
 ## License
