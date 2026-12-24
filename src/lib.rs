@@ -132,6 +132,8 @@ pub struct DvdStep {
     local: Pattern,
     sr: f32,
     free_beat: f64,
+    was_playing: bool,
+    run_gain: f32,
 }
 
 impl Default for DvdStep {
@@ -145,6 +147,8 @@ impl Default for DvdStep {
             local,
             sr: 48000.0,
             free_beat: 0.0,
+            was_playing: false,
+            run_gain: 0.0,
         }
     }
 }
@@ -204,13 +208,22 @@ impl Plugin for DvdStep {
 
         let transport = context.transport();
         let tempo = transport.tempo.unwrap_or(120.0).max(20.0);
+        // the sequencer only runs with the host transport and always sits on the host's grid
         let playing = transport.playing;
-        let mut beat = if playing {
-            transport.pos_beats().unwrap_or(self.free_beat)
+        let mut beat = transport.pos_beats().unwrap_or(self.free_beat);
+        if playing && !self.was_playing {
+            // fresh start: no trigger left over from before the stop
+            self.engine.reset();
+            self.run_gain = 0.0;
+        }
+        self.was_playing = playing;
+        let inc = if playing {
+            tempo / 60.0 / f64::from(self.sr)
         } else {
-            self.free_beat
+            0.0
         };
-        let inc = tempo / 60.0 / f64::from(self.sr);
+        // 10 ms fade between the sequencer and plain dry on stop/start
+        let run_step = 1.0 / (0.010 * self.sr);
 
         let g = Globals {
             sr: self.sr,
@@ -232,7 +245,26 @@ impl Plugin for DvdStep {
                 continue;
             };
             let dry = [*l, *r];
-            let wet = self.engine.process(dry, beat, &self.local, &g);
+            let target = if playing { 1.0 } else { 0.0 };
+            if self.run_gain < target {
+                self.run_gain = (self.run_gain + run_step).min(1.0);
+            } else if self.run_gain > target {
+                self.run_gain = (self.run_gain - run_step).max(0.0);
+            }
+            let wet = if playing || self.run_gain > 0.0 {
+                // on stop the running trigger plays on (beat frozen, no new steps) while it fades
+                let w = self.engine.process(dry, beat, &self.local, &g);
+                if !playing && self.run_gain <= 0.0 {
+                    self.engine.reset();
+                }
+                [
+                    dry[0] + (w[0] - dry[0]) * self.run_gain,
+                    dry[1] + (w[1] - dry[1]) * self.run_gain,
+                ]
+            } else {
+                self.engine.idle(dry);
+                dry
+            };
             let o0 = (dry[0] + (wet[0] - dry[0]) * mix) * gain;
             let o1 = (dry[1] + (wet[1] - dry[1]) * mix) * gain;
             *l = if o0.is_finite() { o0 } else { 0.0 };
