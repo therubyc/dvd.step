@@ -19,12 +19,20 @@ use std::sync::Arc;
 
 pub const WIDTH: u32 = 1040;
 /// Height with three lanes, the largest the window gets.
-pub const HEIGHT: u32 = 842;
+pub const HEIGHT: u32 = 874;
 
 /// The window grows and shrinks with the lanes, so one lane leaves no empty space.
 pub fn height_for(lanes: usize) -> u32 {
-    let lanes_bottom = 196 + 30 + 80 * lanes as u32 + 4;
-    lanes_bottom + 22 + PANEL_H as u32 + 8 + 40
+    196 + lanes_h(lanes) as u32 + 22 + PANEL_H as u32 + 8 + 40
+}
+
+/// Height of the lanes card: the lanes, plus the "+ lane" row while there is room for one.
+fn lanes_h(n: usize) -> f32 {
+    if n < MAX_LANES {
+        66.0 + 80.0 * n as f32
+    } else {
+        34.0 + 80.0 * n as f32
+    }
 }
 
 const BLUE: Color32 = Color32::from_rgb(0x00, 0x00, 0xAA);
@@ -57,8 +65,10 @@ const SEQ_W: f32 = 964.0;
 const ROW: f32 = 28.0;
 const LANE_H: f32 = 80.0;
 const TILE_H: f32 = 22.0 + 80.0;
-/// The device panel has the same height for a lane and for a step (4 rows under the tiles).
-const PANEL_H: f32 = 30.0 + 4.0 * 38.0 + TILE_H + 18.0;
+/// The device panel: title, variant row, the six displays, the three boxes. Same for a lane and a step.
+const PANEL_H: f32 = 28.0 + 38.0 + TILE_H + 22.0 + BOX_H + 16.0;
+/// The Trigger / Motion / Fill boxes: three rows each.
+const BOX_H: f32 = 128.0;
 
 struct UiState {
     lane: usize,
@@ -80,6 +90,12 @@ struct UiState {
     flash: u64,
     /// The open preset menu (from the last frame): the step cells ignore the pointer there.
     block: Option<Rect>,
+    /// The popup drawn this frame (blocks the step cells next frame).
+    block_next: Option<Rect>,
+    /// The open popup list (device, lane menu, condition), if any.
+    pop: Option<egui::Id>,
+    /// Drag distance not yet turned into steps by a drag number.
+    drag_acc: f32,
 }
 
 pub fn create(params: Arc<DvdParams>, vis: Arc<Vis>) -> Option<Box<dyn Editor>> {
@@ -100,6 +116,9 @@ pub fn create(params: Arc<DvdParams>, vis: Arc<Vis>) -> Option<Box<dyn Editor>> 
         jumps_seen: [0; MAX_LANES],
         flash: 0,
         block: None,
+        block_next: None,
+        pop: None,
+        drag_acc: 0.0,
     };
     create_egui_editor(
         params.editor_state.clone(),
@@ -364,34 +383,6 @@ fn dashed_rect(p: &egui::Painter, r: Rect, c: Color32) {
     }
 }
 
-/// ‹ value › box. Returns -1 / +1 when an arrow was clicked.
-fn stepper(
-    ui: &mut egui::Ui,
-    st: &mut UiState,
-    id: impl std::hash::Hash + Copy,
-    r: Rect,
-    val: &str,
-    tip_l: &str,
-    tip_v: &str,
-    tip_r: &str,
-) -> i32 {
-    let a = rect(r.left(), r.top(), 24.0, r.height());
-    let b = rect(r.right() - 24.0, r.top(), 24.0, r.height());
-    let m = Rect::from_min_max(
-        Pos2::new(a.right() + 4.0, r.top()),
-        Pos2::new(b.left() - 4.0, r.bottom()),
-    );
-    let mut d = 0;
-    if btn(ui, st, (id, "l"), a, "", "‹", false, tip_l).clicked() {
-        d = -1;
-    }
-    btn(ui, st, (id, "v"), m, "", val, false, tip_v);
-    if btn(ui, st, (id, "r"), b, "", "›", false, tip_r).clicked() {
-        d = 1;
-    }
-    d
-}
-
 /// A grey card with a hard black shadow, an inset frame and a centred title.
 fn card(p: &egui::Painter, r: Rect, title: &str) {
     p.rect_filled(r.translate(Vec2::new(10.0, 10.0)), 0.0, BLACK);
@@ -429,6 +420,13 @@ fn draw(
 ) {
     let painter = ui.painter().clone();
     painter.rect_filled(rect(0.0, 0.0, WIDTH as f32, 2000.0), 0.0, BLUE);
+    // popups drawn last frame keep the step cells under them quiet this frame
+    st.block = st.block_next.take();
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        st.pop = None;
+        st.menu = false;
+        st.step = None;
+    }
 
     let mut pat: Pattern = params.pattern.read().map(|p| p.clone()).unwrap_or_default();
     pat.sanitize();
@@ -448,37 +446,36 @@ fn draw(
         WHITE,
     );
 
+    // ---- master: the global controls in one card
     let y = 64.0;
-    card(&painter, rect(264.0, y, 184.0, 112.0), "Output");
-    param_row(
-        ui,
-        st,
-        setter,
-        &params.mix,
-        rect(286.0, y + 26.0, 140.0, ROW),
-        "◐",
-        "Mix",
-        "Mix: amount of effect. 0 % = dry, 100 % = effect only.",
-    );
-    param_row(
-        ui,
-        st,
-        setter,
-        &params.gain,
-        rect(286.0, y + 64.0, 140.0, ROW),
-        "▶",
-        "Out",
-        "Out: output level, -24 to +12 dB.",
-    );
-    card(&painter, rect(464.0, y, 184.0, 112.0), "Disc");
-    param_row(ui, st, setter, &params.wear, rect(486.0, y + 26.0, 140.0, ROW), "░", "Wear", "Wear: the big knob. Moves every device from a clean to a scratched disc. Good for automation.");
-    param_row(ui, st, setter, &params.seed, rect(486.0, y + 64.0, 140.0, ROW), "#", "Seed", "Seed: same seed = same randomness at the same song position. Another seed = another version.");
-    chain_card(ui, st, &mut pat, rect(664.0, y, 360.0, 112.0));
+    card(&painter, rect(264.0, y, 760.0, 112.0), "Master");
+    param_row(ui, st, setter, &params.wear, rect(286.0, y + 26.0, 390.0, ROW), "░", "Wear", "Wear: the big knob. Moves every device from a clean to a scratched disc. Good for automation.");
+    param_row(ui, st, setter, &params.mix, rect(694.0, y + 26.0, 308.0, ROW), "◐", "Mix", "Mix: amount of effect for the whole plugin. 0 % = dry, 100 % = effect only.");
+    param_row(ui, st, setter, &params.seed, rect(286.0, y + 64.0, 250.0, ROW), "#", "Seed", "Seed: same seed = same randomness at the same song position. Another seed = another take.");
+    if btn(ui, st, "take", rect(546.0, y + 64.0, 130.0, ROW), "⚄", "new take", false, "Rolls a new seed: the same pattern plays another take.").clicked() {
+        let mut r = Rng::new(st.frame.wrapping_mul(6007) ^ 0x5eed);
+        let s = r.below(1000) as i32;
+        setter.begin_set_parameter(&params.seed);
+        setter.set_parameter(&params.seed, s);
+        setter.end_set_parameter(&params.seed);
+    }
+    param_row(ui, st, setter, &params.gain, rect(694.0, y + 64.0, 200.0, ROW), "▶", "Out", "Out: output level, -24 to +12 dB.");
+    let byp = params.bypass.value();
+    if btn(ui, st, "bypass", rect(906.0, y + 64.0, 96.0, ROW), "⊙", "bypass", byp, "Bypass: passes the audio through.").clicked() {
+        setter.begin_set_parameter(&params.bypass);
+        setter.set_parameter(&params.bypass, !byp);
+        setter.end_set_parameter(&params.bypass);
+    }
 
     let lanes_bottom = lanes(ui, st, &mut pat, vis, 196.0);
     let mut look = Look::from_index(params.look.read().map(|l| *l).unwrap_or(0));
     let look0 = look;
-    panel(ui, st, &mut pat, vis, &mut look, lanes_bottom + 22.0);
+    panel(ui, st, &mut pat, vis, look, lanes_bottom + 22.0);
+    // the display look is a view setting: top right, next to the presets
+    if btn(ui, st, "look", rect(928.0, 16.0, 96.0, ROW), "◫", look.name(), false, &format!("Switch the displays. {}", look.tip())).clicked() {
+        let i = Look::ALL.iter().position(|x| *x == look).unwrap_or(0);
+        look = Look::ALL[(i + 1) % Look::ALL.len()];
+    }
     if look != look0 {
         if let Ok(mut w) = params.look.write() {
             *w = Look::ALL.iter().position(|x| *x == look).unwrap_or(0) as u8;
@@ -532,110 +529,144 @@ fn param_row<P: Param>(
     }
 }
 
-// ------------------------------------------------------------------ chain: add / pick / remove lanes
+// ------------------------------------------------------------------ popups and drag numbers
 
-fn chain_card(ui: &mut egui::Ui, st: &mut UiState, pat: &mut Pattern, r: Rect) {
-    let painter = ui.painter().clone();
-    card(&painter, r, "Chain");
-    let n = pat.count();
-    let w = 98.0;
-    for i in 0..MAX_LANES {
-        let x = r.left() + 22.0 + i as f32 * (w + 16.0);
-        let br = rect(x, r.top() + 26.0, w, ROW);
-        if i < n {
-            let d = pat.lanes[i].device;
-            let tip = format!(
-                "Lane {}: {} Click to show its device below.",
-                LANE_NAMES[i],
-                d.tip()
-            );
-            if btn(
-                ui,
-                st,
-                ("chain", i),
-                br,
-                d.glyph(),
-                &format!("{} {}", LANE_NAMES[i], d.name()),
-                st.lane == i,
-                &tip,
-            )
-            .clicked()
-            {
-                st.lane = i;
-                st.step = None;
-            }
-            if i + 1 < n {
-                painter.text(
-                    Pos2::new(x + w + 8.0, br.center().y),
-                    Align2::CENTER_CENTER,
-                    "→",
-                    sym(12.0),
-                    BLACK,
-                );
-            }
-            if n > 1
-                && btn(
-                    ui,
-                    st,
-                    ("chainx", i),
-                    rect(x, r.top() + 64.0, w, ROW),
-                    "✕",
-                    "remove",
-                    false,
-                    &format!("Remove lane {}.", LANE_NAMES[i]),
-                )
-                .clicked()
-            {
-                for j in i..MAX_LANES - 1 {
-                    pat.lanes[j] = pat.lanes[j + 1];
-                }
-                pat.lanes[MAX_LANES - 1] = Lane::new(Device::Error);
-                pat.n -= 1;
-                st.lane = st.lane.min(pat.count() - 1);
-                st.step = None;
-                return;
-            }
-        } else if i == n {
-            if btn(
-                ui,
-                st,
-                ("chainadd", i),
-                br,
-                "+",
-                "lane",
-                false,
-                "Add a lane after this one. Up to three devices in series.",
-            )
-            .clicked()
-            {
-                let used: Vec<Device> = pat.lanes[..n].iter().map(|l| l.device).collect();
-                let d = [
-                    Device::Crush,
-                    Device::Error,
-                    Device::Scratch,
-                    Device::Spin,
-                    Device::Skip,
-                ]
-                .into_iter()
-                .find(|d| !used.contains(d))
-                .unwrap_or(Device::Crush);
-                pat.lanes[n] = Lane::new(d);
-                pat.n += 1;
-                st.lane = n;
-                st.step = None;
-            }
-        } else {
-            dashed_rect(&painter, br, RULE);
-        }
-    }
+/// Opens or closes the popup `key`.
+fn pop_toggle(st: &mut UiState, key: egui::Id) {
+    st.pop = if st.pop == Some(key) { None } else { Some(key) };
 }
 
-// ------------------------------------------------------------------ lanes
+/// A list under `anchor` while popup `key` is open. Items: (text, explanation).
+/// Returns the picked item; a click anywhere else closes it.
+fn popup(
+    ui: &mut egui::Ui,
+    st: &mut UiState,
+    key: egui::Id,
+    anchor: Rect,
+    w: f32,
+    items: &[(String, String)],
+    cur: Option<usize>,
+    up: bool,
+) -> Option<usize> {
+    if st.pop != Some(key) {
+        return None;
+    }
+    let ih = 26.0;
+    let mh = 8.0 + items.len() as f32 * ih + 8.0;
+    let my = if up { anchor.top() - 4.0 - mh } else { anchor.bottom() + 4.0 };
+    let mr = rect(anchor.left(), my, w, mh);
+    let click = ui.input(|i| i.pointer.primary_clicked());
+    let hover = ui.input(|i| i.pointer.hover_pos());
+    let mut picked = None;
+    st.block_next = Some(mr.expand(8.0));
+    egui::Area::new(key.with("area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(mr.min)
+        .show(ui.ctx(), |aui| {
+            aui.allocate_rect(Rect::from_min_size(mr.min, mr.size() + Vec2::splat(6.0)), Sense::click());
+            let p = aui.painter();
+            p.rect_filled(mr.translate(Vec2::new(6.0, 6.0)), 0.0, BLACK);
+            p.rect_filled(mr, 0.0, GREY);
+            frame_rect(p, mr, BLACK);
+            for (i, (txt, sub)) in items.iter().enumerate() {
+                let r = rect(mr.left() + 4.0, mr.top() + 8.0 + i as f32 * ih, w - 8.0, ih);
+                let hov = hover.map(|pp| r.contains(pp)).unwrap_or(false);
+                let on = hov || cur == Some(i);
+                if on {
+                    p.rect_filled(r, 0.0, RED);
+                }
+                label(p, Pos2::new(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, "", txt, 20.0, if on { WHITE } else { BLACK });
+                if !sub.is_empty() {
+                    p.text(Pos2::new(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, sub, mono(17.0), if on { WHITE } else { DIM });
+                }
+                if hov && click {
+                    picked = Some(i);
+                }
+            }
+        });
+    let ip = ui.input(|i| i.pointer.interact_pos()).unwrap_or_default();
+    if picked.is_some() || (click && !mr.contains(ip) && !anchor.contains(ip)) {
+        st.pop = None;
+    }
+    if hover.map(|pp| mr.contains(pp)).unwrap_or(false) {
+        st.tip = Some("Pick one. Esc or a click elsewhere closes the list.".into());
+    }
+    picked
+}
+
+/// A value box you drag up/down (or scroll). Click = one up, right click = one down.
+/// Returns the change in steps (up = positive).
+fn dragnum(ui: &mut egui::Ui, st: &mut UiState, id: impl std::hash::Hash, r: Rect, txt: &str, tip: &str) -> i32 {
+    let resp = ui.interact(r, ui.id().with(("dn", id)), Sense::click_and_drag());
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, if resp.hovered() || resp.dragged() { CTLH } else { CTL });
+    frame_rect(p, r, BLACK);
+    p.text(Pos2::new(r.center().x - 6.0, r.center().y), Align2::CENTER_CENTER, txt, mono(20.0), BLACK);
+    p.text(Pos2::new(r.right() - 8.0, r.center().y), Align2::CENTER_CENTER, "↕", sym(11.0), DIM);
+    let mut d = 0;
+    if resp.hovered() {
+        st.tip = Some(format!("{tip} Drag up/down or scroll. Click = up, right click = down."));
+        let sc = ui.input(|i| i.raw_scroll_delta.y);
+        if sc != 0.0 {
+            d += sc.signum() as i32;
+        }
+    }
+    if resp.drag_started() {
+        st.drag_acc = 0.0;
+    }
+    if resp.dragged() {
+        let dd = resp.drag_delta();
+        st.drag_acc += dd.x - dd.y;
+        while st.drag_acc >= 14.0 {
+            d += 1;
+            st.drag_acc -= 14.0;
+        }
+        while st.drag_acc <= -14.0 {
+            d -= 1;
+            st.drag_acc += 14.0;
+        }
+    }
+    if resp.clicked() {
+        d += 1;
+    }
+    if resp.secondary_clicked() {
+        d -= 1;
+    }
+    d
+}
+
+/// A group box inside the panel: thin frame, title in the top-left corner.
+fn group(p: &egui::Painter, r: Rect, icon: &str, title: &str, hot: bool) {
+    frame_rect(p, r, BLACK);
+    let g = label(p, Pos2::new(-1000.0, -1000.0), Align2::LEFT_TOP, icon, title, 20.0, BLUE);
+    let tr = rect(r.left() + 8.0, r.top() - 9.0, g.width() + 12.0, 18.0);
+    p.rect_filled(tr, 0.0, GREY);
+    label(p, Pos2::new(tr.left() + 6.0, tr.center().y), Align2::LEFT_CENTER, icon, title, 20.0, if hot { RED } else { BLUE });
+}
+
+/// Covers controls that do not belong to what is being edited. Clicking it calls the
+/// owner (e.g. back to the lane). Drawn after the controls, so it takes their clicks.
+fn veil(ui: &mut egui::Ui, st: &mut UiState, id: impl std::hash::Hash, r: Rect, msg: &str, tip: &str) -> bool {
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0xAA, 0xAA, 0xAA, 205));
+    p.text(r.center(), Align2::CENTER_CENTER, msg, mono(19.0), DIM);
+    let resp = ui.interact(r, ui.id().with(("veil", id)), Sense::click());
+    if resp.hovered() {
+        st.tip = Some(tip.to_string());
+    }
+    resp.clicked()
+}
+
+fn small_label(p: &egui::Painter, x: f32, y: f32, txt: &str) {
+    p.text(Pos2::new(x, y + ROW / 2.0), Align2::LEFT_CENTER, txt, mono(20.0), BLACK);
+}
+
+// ------------------------------------------------------------------ lanes: when things happen
 
 fn lanes(ui: &mut egui::Ui, st: &mut UiState, pat: &mut Pattern, vis: &Vis, top: f32) -> f32 {
     let painter = ui.painter().clone();
     let n = pat.count();
-    let bottom = top + 30.0 + n as f32 * LANE_H + 4.0;
+    let bottom = top + lanes_h(n);
     let title = match n {
         1 => "Lane A".to_string(),
         2 => "Lanes · A → B".to_string(),
@@ -650,149 +681,129 @@ fn lanes(ui: &mut egui::Ui, st: &mut UiState, pat: &mut Pattern, vis: &Vis, top:
         st.painting = None;
     }
     for li in 0..n {
-        lane(ui, st, pat, vis, li, top + 28.0 + li as f32 * LANE_H);
+        if lane(ui, st, pat, vis, li, top + 28.0 + li as f32 * LANE_H) {
+            // the lane list changed (removed / moved): draw it fresh next frame
+            return bottom;
+        }
+    }
+    if n < MAX_LANES {
+        let y = top + 28.0 + n as f32 * LANE_H;
+        if btn(ui, st, "addlane", rect(SEQ_X, y, 130.0, ROW), "+", "lane", false, "Add a lane after the last one. Up to three devices in series: A → B → C.").clicked() {
+            let used: Vec<Device> = pat.lanes[..n].iter().map(|l| l.device).collect();
+            let d = [Device::Crush, Device::Error, Device::Scratch, Device::Spin, Device::Skip]
+                .into_iter()
+                .find(|d| !used.contains(d))
+                .unwrap_or(Device::Crush);
+            pat.lanes[n] = Lane::new(d);
+            pat.n += 1;
+            st.lane = n;
+            st.step = None;
+        }
+        painter.text(
+            Pos2::new(SEQ_X + 146.0, y + ROW / 2.0),
+            Align2::LEFT_CENTER,
+            "up to three devices in series, each one plays into the next",
+            mono(19.0),
+            DIM,
+        );
     }
     bottom
 }
 
-fn lane(ui: &mut egui::Ui, st: &mut UiState, pat: &mut Pattern, vis: &Vis, li: usize, y: f32) {
+/// Draws one lane. Returns true when the lane list changed under it.
+fn lane(ui: &mut egui::Ui, st: &mut UiState, pat: &mut Pattern, vis: &Vis, li: usize, y: f32) -> bool {
     let painter = ui.painter().clone();
     let x0 = SEQ_X;
     let sel_lane = st.lane == li;
+    let n = pat.count();
+
+    // ---- row 1: lane head = device, play mode, length × rate, mix, tools
+    {
+        let l = &pat.lanes[li];
+        let head = rect(x0, y, 210.0, ROW);
+        let arrow = rect(head.right() - 30.0, y, 30.0, ROW);
+        let body = Rect::from_min_max(head.min, Pos2::new(arrow.left(), head.bottom()));
+        let resp = ui.interact(body, ui.id().with(("head", li)), Sense::click());
+        let aresp = ui.interact(arrow, ui.id().with(("heada", li)), Sense::click());
+        let fill = if sel_lane { RED } else if resp.hovered() { CTLH } else { CTL };
+        painter.rect_filled(head, 0.0, fill);
+        frame_rect(&painter, head, BLACK);
+        let ink = if sel_lane { WHITE } else { BLACK };
+        painter.text(Pos2::new(head.left() + 10.0, head.center().y), Align2::LEFT_CENTER, LANE_NAMES[li], mono(22.0), ink);
+        label(&painter, Pos2::new(head.left() + 34.0, head.center().y), Align2::LEFT_CENTER, l.device.glyph(), l.device.name(), 20.0, ink);
+        painter.rect_filled(rect(arrow.left(), y + 4.0, 1.0, ROW - 8.0), 0.0, ink);
+        painter.text(arrow.center(), Align2::CENTER_CENTER, "▼", sym(11.0), if aresp.hovered() { if sel_lane { YELLOW } else { RED } } else { ink });
+        if resp.hovered() {
+            st.tip = Some(format!("Lane {}: {} Click to show it below.", LANE_NAMES[li], l.device.tip()));
+        }
+        if aresp.hovered() {
+            st.tip = Some(format!("Lane {}: pick another device.", LANE_NAMES[li]));
+        }
+        if resp.clicked() {
+            st.lane = li;
+            st.step = None;
+        }
+        let key = ui.id().with(("devpop", li));
+        if aresp.clicked() {
+            pop_toggle(st, key);
+        }
+        let items: Vec<(String, String)> = Device::ALL
+            .iter()
+            .map(|d| (format!("{} {}", d.glyph(), d.name()), d.model().to_string()))
+            .collect();
+        if let Some(i) = popup(ui, st, key, head, 660.0, &items, Some(l.device.index()), false) {
+            pat.lanes[li].set_device(Device::from_index(i));
+            st.lane = li;
+            st.step = None;
+        }
+    }
     let l = &mut pat.lanes[li];
 
-    // ---- row 1: chip, device, mode, fill, motion, steps, length, tools
-    if btn(
-        ui,
-        st,
-        ("chip", li),
-        rect(x0, y, 40.0, ROW),
-        "",
-        LANE_NAMES[li],
-        sel_lane,
-        &format!("Lane {}: show its device below.", LANE_NAMES[li]),
-    )
-    .clicked()
-    {
-        st.lane = li;
-        st.step = None;
+    // play mode: one switch for every / set / fill
+    let modes: [(&str, &str); 3] = [
+        ("every", "every: every step fires the device. Set steps change variant, condition and values."),
+        ("set", "set: only the steps you set fire, the rest stays dry."),
+        ("fill", "fill: the lane stays dry and only plays a fill at the end of every x-th cycle (Fill box below)."),
+    ];
+    let cur_mode = if l.fill_on { 2 } else if l.mode == Mode::Whole { 0 } else { 1 };
+    for (i, (name, tip)) in modes.iter().enumerate() {
+        if btn(ui, st, ("mode", li, i), rect(x0 + 218.0 + i as f32 * 72.0, y, 70.0, ROW), "", name, cur_mode == i, tip).clicked() {
+            match i {
+                0 => {
+                    l.mode = Mode::Whole;
+                    l.fill_on = false;
+                }
+                1 => {
+                    l.mode = Mode::Steps;
+                    l.fill_on = false;
+                }
+                _ => l.fill_on = true,
+            }
+        }
     }
-    let d = stepper(
-        ui,
-        st,
-        ("dev", li),
-        rect(x0 + 48.0, y, 230.0, ROW),
-        &format!("{} {}", l.device.glyph(), l.device.name()),
-        "Other device.",
-        l.device.tip(),
-        "Other device.",
-    );
-    if d != 0 {
-        let i = (l.device.index() as i32 + d).rem_euclid(Device::ALL.len() as i32) as usize;
-        l.set_device(Device::from_index(i));
-        st.lane = li;
-        st.step = None;
-    }
-    if btn(
-        ui,
-        st,
-        ("whole", li),
-        rect(x0 + 286.0, y, 80.0, ROW),
-        "",
-        "whole",
-        l.mode == Mode::Whole,
-        "whole: every step fires. Set steps switch variant, condition and values.",
-    )
-    .clicked()
-    {
-        l.mode = Mode::Whole;
-    }
-    if btn(
-        ui,
-        st,
-        ("steps", li),
-        rect(x0 + 370.0, y, 80.0, ROW),
-        "",
-        "steps",
-        l.mode == Mode::Steps,
-        "steps: only set steps fire, the rest stays dry.",
-    )
-    .clicked()
-    {
-        l.mode = Mode::Steps;
-    }
-    let ftxt = format!("fill x{}", FILL_EVERY[l.fill_every as usize]);
-    if btn(ui, st, ("fill", li), rect(x0 + 458.0, y, 96.0, ROW), "", &ftxt, l.fill_on, "Fill on: the lane stays dry and only plays a varied fill at the end of every x-th cycle. Settings below.").clicked() {
-        l.fill_on = !l.fill_on;
-    }
-    let mi = Motion::ALL.iter().position(|m| *m == l.motion).unwrap_or(0);
-    let mtxt = format!("~ {}", l.motion.name());
-    if btn(
-        ui,
-        st,
-        ("motion", li),
-        rect(x0 + 558.0, y, 104.0, ROW),
-        "",
-        &mtxt,
-        l.motion != Motion::Off,
-        "Motion: repeat, roll or stretch after the device. Click to cycle, details below.",
-    )
-    .clicked()
-    {
-        l.motion = Motion::ALL[(mi + 1) % Motion::ALL.len()];
-    }
-    let d = stepper(
-        ui,
-        st,
-        ("len", li),
-        rect(x0 + 670.0, y, 96.0, ROW),
-        &format!("{:02}", l.len),
-        "Fewer steps.",
-        "Steps in this lane (1 to 32). Different lengths make polyrhythms.",
-        "More steps.",
-    );
+
+    // length × rate
+    let d = dragnum(ui, st, ("len", li), rect(x0 + 444.0, y, 74.0, ROW), &format!("{:02}", l.len), "Steps in this lane (1 to 32). Different lengths make polyrhythms.");
     l.len = (i32::from(l.len) + d).clamp(1, MAX_STEPS as i32) as u8;
-    let d = stepper(
-        ui,
-        st,
-        ("rate", li),
-        rect(x0 + 770.0, y, 100.0, ROW),
-        l.rate.label(),
-        "Shorter steps.",
-        "Step length. 1/20 and 1/28 are quintuplets and septuplets.",
-        "Longer steps.",
-    );
+    painter.text(Pos2::new(x0 + 527.0, y + ROW / 2.0), Align2::CENTER_CENTER, "×", sym(13.0), BLACK);
+    let d = dragnum(ui, st, ("rate", li), rect(x0 + 536.0, y, 80.0, ROW), l.rate.label(), "Step length. Up = longer. 1/20 and 1/28 are quintuplets and septuplets.");
     if d != 0 {
         l.rate = l.rate.step(-d);
     }
+
+    // lane mix, like a channel fader
+    small_label(&painter, x0 + 630.0, y, "mix");
+    if let Some(nv) = track(ui, st, ("lmix", li), rect(x0 + 666.0, y, 160.0, ROW), l.mix, &format!("{:.0} %", l.mix * 100.0), false, "Mix of this lane: how much of its device plays into the next lane. The Master mix is for the whole plugin.") {
+        l.mix = nv;
+    }
+
+    // tools: mute, generate, clear, lane menu
     let tw = 28.0;
-    let tx = x0 + SEQ_W - 3.0 * tw - 8.0;
-    if btn(
-        ui,
-        st,
-        ("mute", li),
-        rect(tx, y, tw, ROW),
-        "⊘",
-        "",
-        !l.on,
-        &format!("Mute lane {}.", LANE_NAMES[li]),
-    )
-    .clicked()
-    {
+    let tx = x0 + SEQ_W - 4.0 * tw - 12.0;
+    if btn(ui, st, ("mute", li), rect(tx, y, tw, ROW), "⊘", "", !l.on, &format!("Mute lane {}.", LANE_NAMES[li])).clicked() {
         l.on = !l.on;
     }
-    if btn(
-        ui,
-        st,
-        ("rnd", li),
-        rect(tx + tw + 4.0, y, tw, ROW),
-        "⚄",
-        "",
-        false,
-        "Rolls steps and variants, within the device.",
-    )
-    .clicked()
-    {
+    if btn(ui, st, ("rnd", li), rect(tx + tw + 4.0, y, tw, ROW), "⚄", "", false, "Generate: rolls steps and variants, within the device.").clicked() {
         let mut r = Rng::new(st.frame.wrapping_mul(7919) ^ li as u64);
         for i in 0..MAX_STEPS {
             l.steps[i] = if i < l.len as usize && r.f32() < 0.22 {
@@ -807,21 +818,62 @@ fn lane(ui: &mut egui::Ui, st: &mut UiState, pat: &mut Pattern, vis: &Vis, li: u
         }
         st.step = None;
     }
-    if btn(
-        ui,
-        st,
-        ("clr", li),
-        rect(tx + 2.0 * (tw + 4.0), y, tw, ROW),
-        "✕",
-        "",
-        false,
-        &format!("Clears the steps of lane {}.", LANE_NAMES[li]),
-    )
-    .clicked()
-    {
+    if btn(ui, st, ("clr", li), rect(tx + 2.0 * (tw + 4.0), y, tw, ROW), "✕", "", false, &format!("Clears the steps of lane {}.", LANE_NAMES[li])).clicked() {
         l.steps = [Step::default(); MAX_STEPS];
         st.step = None;
     }
+    let mr = rect(tx + 3.0 * (tw + 4.0), y, tw, ROW);
+    let key = ui.id().with(("lanemenu", li));
+    if btn(ui, st, ("menu", li), mr, "", "⋯", st.pop == Some(key), "Lane menu: move the lane up or down (the order changes the sound), remove it.").clicked() {
+        pop_toggle(st, key);
+    }
+    let mut items: Vec<(String, String)> = Vec::new();
+    let mut acts: Vec<u8> = Vec::new();
+    if li > 0 {
+        items.push(("move up".into(), "plays earlier in the chain".into()));
+        acts.push(0);
+    }
+    if li + 1 < n {
+        items.push(("move down".into(), "plays later in the chain".into()));
+        acts.push(1);
+    }
+    if n > 1 {
+        items.push(("remove lane".into(), String::new()));
+        acts.push(2);
+    }
+    if items.is_empty() {
+        items.push(("only lane".into(), "add one with + lane".into()));
+        acts.push(9);
+    }
+    let anchor = rect(mr.right() - 300.0, mr.top(), 300.0, mr.height());
+    if let Some(i) = popup(ui, st, key, anchor, 300.0, &items, None, false) {
+        match acts[i] {
+            0 => {
+                pat.lanes.swap(li, li - 1);
+                st.lane = li - 1;
+                st.step = None;
+                return true;
+            }
+            1 => {
+                pat.lanes.swap(li, li + 1);
+                st.lane = li + 1;
+                st.step = None;
+                return true;
+            }
+            2 => {
+                for j in li..MAX_LANES - 1 {
+                    pat.lanes[j] = pat.lanes[j + 1];
+                }
+                pat.lanes[MAX_LANES - 1] = Lane::new(Device::Error);
+                pat.n -= 1;
+                st.lane = st.lane.min(pat.count() - 1);
+                st.step = None;
+                return true;
+            }
+            _ => {}
+        }
+    }
+    let l = &mut pat.lanes[li];
 
     // ---- row 2: 32 steps
     let cy = y + 36.0;
@@ -974,16 +1026,17 @@ fn lane(ui: &mut egui::Ui, st: &mut UiState, pat: &mut Pattern, vis: &Vis, li: u
             st.say = Some((format!("{nm}: {txt}"), ui.input(|i| i.time)));
         }
     }
+    false
 }
 
-// ------------------------------------------------------------------ the device panel
+// ------------------------------------------------------------------ the device panel: what happens
 
 fn panel(
     ui: &mut egui::Ui,
     st: &mut UiState,
     pat: &mut Pattern,
     vis: &Vis,
-    look: &mut Look,
+    look: Look,
     top: f32,
 ) {
     let painter = ui.painter().clone();
@@ -996,56 +1049,18 @@ fn panel(
     let dev = l.device;
     let bottom = top + PANEL_H;
     let title = match step_i {
-        Some(si) => format!(
-            "{}·{:02} · {} {} · Step",
-            LANE_NAMES[li],
-            si + 1,
-            dev.glyph(),
-            dev.name()
-        ),
-        None => format!(
-            "{} · {} {} · {}",
-            LANE_NAMES[li],
-            dev.glyph(),
-            dev.name(),
-            dev.model()
-        ),
+        Some(si) => format!("{}·{:02} · {} {} · Step", LANE_NAMES[li], si + 1, dev.glyph(), dev.name()),
+        None => format!("{} · {} {} · {}", LANE_NAMES[li], dev.glyph(), dev.name(), dev.model()),
     };
-    card(
-        &painter,
-        Rect::from_min_max(Pos2::new(16.0, top), Pos2::new(1024.0, bottom)),
-        &title,
-    );
+    let pr = Rect::from_min_max(Pos2::new(16.0, top), Pos2::new(1024.0, bottom));
+    card(&painter, pr, &title);
+    if step_i.is_some() {
+        // editing one step: the whole panel says so
+        painter.rect_stroke(pr.expand(2.0), 0.0, Stroke::new(3.0_f32, RED), StrokeKind::Outside);
+    }
     let x0 = SEQ_X;
     let mut y = top + 28.0;
     let lx = x0 + 132.0;
-    let row_label = |p: &egui::Painter,
-                     st: &mut UiState,
-                     ui: &egui::Ui,
-                     y: f32,
-                     icon: &str,
-                     name: &str,
-                     tip: &str| {
-        label(
-            p,
-            Pos2::new(x0, y + ROW / 2.0),
-            Align2::LEFT_CENTER,
-            icon,
-            name,
-            21.0,
-            BLUE,
-        );
-        if ui
-            .interact(
-                rect(x0, y, 120.0, ROW),
-                ui.id().with(("rl", name)),
-                Sense::hover(),
-            )
-            .hovered()
-        {
-            st.tip = Some(tip.to_string());
-        }
-    };
 
     // ---- variant
     let names = dev.variants();
@@ -1056,9 +1071,12 @@ fn panel(
     let vtip = if step_i.is_some() {
         "Variant of this step."
     } else {
-        "Lane variant: used by whole mode, by fills and by newly set steps."
+        "Lane variant: plays in every mode, in fills and on every newly set step."
     };
-    row_label(&painter, st, ui, y, "◆", "Variant", vtip);
+    label(&painter, Pos2::new(x0, y + ROW / 2.0), Align2::LEFT_CENTER, "◆", "Variant", 21.0, BLUE);
+    if ui.interact(rect(x0, y, 120.0, ROW), ui.id().with("vlab"), Sense::hover()).hovered() {
+        st.tip = Some(vtip.into());
+    }
     for v in 0..=NV {
         let (txt, tip) = if v < NV {
             (names[v], dev.variant_tip(v))
@@ -1074,36 +1092,16 @@ fn panel(
             }
         }
     }
-    if step_i.is_some()
-        && btn(
-            ui,
-            st,
-            "back",
-            rect(x0 + SEQ_W - 120.0, y, 120.0, ROW),
-            "←",
-            "Lane",
-            false,
-            "Back to the values of the whole lane.",
-        )
-        .clicked()
-    {
+    // what is being edited: the lane or one step
+    let sx = x0 + SEQ_W - 244.0;
+    if btn(ui, st, "edlane", rect(sx, y, 104.0, ROW), "", "lane", step_i.is_none(), "Edit the whole lane. Esc also comes back here.").clicked() {
         st.step = None;
     }
-    if btn(
-        ui,
-        st,
-        "look",
-        rect(x0 + SEQ_W - 240.0, y, 110.0, ROW),
-        "◫",
-        look.name(),
-        false,
-        &format!("Switch the displays. {}", look.tip()),
-    )
-    .clicked()
-    {
-        let i = Look::ALL.iter().position(|x| x == look).unwrap_or(0);
-        *look = Look::ALL[(i + 1) % Look::ALL.len()];
-    }
+    let stxt = match step_i {
+        Some(si) => format!("step {}·{:02}", LANE_NAMES[li], si + 1),
+        None => "step –".to_string(),
+    };
+    btn(ui, st, "edstep", rect(sx + 108.0, y, 136.0, ROW), "", &stxt, step_i.is_some(), "Click a set step in the lane to edit it: variant, condition and locks for that step only.");
     y += 38.0;
 
     // ---- six knobs as little instruments
@@ -1131,15 +1129,7 @@ fn panel(
         let tx = x0 + i as f32 * (tw + 12.0);
         let v = kv[i];
         let inherited = step_i.map(|si| l.steps[si].lock[i] < 0.0).unwrap_or(false);
-        label(
-            &painter,
-            Pos2::new(tx, y + 10.0),
-            Align2::LEFT_CENTER,
-            "",
-            k.name,
-            21.0,
-            BLACK,
-        );
+        label(&painter, Pos2::new(tx, y + 10.0), Align2::LEFT_CENTER, "", k.name, 21.0, BLACK);
         painter.text(
             Pos2::new(tx + tw, y + 10.0),
             Align2::RIGHT_CENTER,
@@ -1148,14 +1138,17 @@ fn panel(
             if inherited { DIM } else { RED },
         );
         let dr = rect(tx, y + 22.0, tw, TILE_H - 22.0);
-        // the display itself, pixel-native, scaled ×2
-        let mut c = Canvas::new(*look, CW, CH);
+        let mut c = Canvas::new(look, CW, CH);
         display::knob(&mut c, dev, var_now, i, &kv, play, st.frame as u32);
         show_canvas(ui, st, ("tile", i), &c, dr);
         if inherited {
             dashed_rect(&painter, dr.expand(2.0), DIM);
         } else {
             frame_rect(&painter, dr.expand(1.0), BLACK);
+            if step_i.is_some() {
+                // a lock: red corner mark, like on the step cell
+                painter.rect_filled(rect(dr.left() + 3.0, dr.top() + 3.0, 5.0, 5.0), 0.0, RED);
+            }
         }
         let resp = ui.interact(dr, ui.id().with(("tilei", i)), Sense::click_and_drag());
         let tip = if step_i.is_some() {
@@ -1164,13 +1157,7 @@ fn panel(
             format!("{} Drag or wheel to change, double click = default.", k.tip)
         };
         if resp.hovered()
-            || ui
-                .interact(
-                    rect(tx, y, tw, 22.0),
-                    ui.id().with(("tl", i)),
-                    Sense::hover(),
-                )
-                .hovered()
+            || ui.interact(rect(tx, y, tw, 22.0), ui.id().with(("tl", i)), Sense::hover()).hovered()
         {
             st.tip = Some(tip);
         }
@@ -1211,158 +1198,70 @@ fn panel(
             }
         }
     }
-    y += TILE_H + 12.0;
+    y += TILE_H + 22.0;
 
-    // ---- condition (step only)
-    if let Some(si) = step_i {
-        row_label(&painter, st, ui, y, "?", "Condition", "When this step fires, like on a classic groovebox: always, only in the fill, never in the fill, every 2nd or 4th cycle, probability.");
-        for (i, c) in Cond::ALL.iter().enumerate() {
-            let r = rect(lx + i as f32 * 104.0, y, 98.0, ROW);
-            if btn(
-                ui,
-                st,
-                ("cond", i),
-                r,
-                "",
-                c.label(),
-                l.steps[si].cond == *c,
-                c.tip(),
-            )
-            .clicked()
-            {
-                l.steps[si].cond = *c;
-            }
-        }
-        y += 38.0;
-    }
+    // ---- three boxes: trigger, motion, fill. They never move or disappear.
+    let bw = (SEQ_W - 24.0) / 3.0;
+    let bh = BOX_H;
+    let row = |k: usize| y + 18.0 + k as f32 * 36.0;
+    let lane_tip = "This belongs to the whole lane. Click to go back to the lane.";
+    let mut back = false;
 
-    // ---- trigger: span, vary, mix
-    row_label(
-        &painter,
-        st,
-        ui,
-        y,
-        "◷",
-        "Trigger",
-        "How long one trigger lasts and how much randomness each trigger adds.",
-    );
+    // trigger
+    let bx = x0;
+    let cx = bx + 84.0;
+    let cw = bw - 94.0;
+    group(&painter, rect(bx, y, bw, bh), "◷", "Trigger", false);
+    small_label(&painter, bx + 12.0, row(0), "Span");
     let sp = SPANS[l.span as usize];
-    let d = stepper(
-        ui,
-        st,
-        "span",
-        rect(lx, y, 150.0, ROW),
-        &format!("{sp} Step{}", if sp == 1 { "" } else { "s" }),
-        "Shorter.",
-        "Span: how many steps one trigger lasts. Longer gestures, e.g. a stop over one bar.",
-        "Longer.",
-    );
+    let d = dragnum(ui, st, "span", rect(cx, row(0), cw, ROW), &format!("{sp} step{}", if sp == 1 { "" } else { "s" }), "Span: how many steps one trigger lasts. Longer gestures, e.g. a stop over one bar.");
     l.span = (i32::from(l.span) + d).clamp(0, SPANS.len() as i32 - 1) as u8;
-    label(
-        &painter,
-        Pos2::new(lx + 170.0, y + ROW / 2.0),
-        Align2::LEFT_CENTER,
-        "",
-        "Vary",
-        21.0,
-        BLACK,
-    );
-    let vt = "Vary: every trigger rolls the knobs a little and sometimes the variant. Never exactly the same twice.";
-    if let Some(nv) = track(
-        ui,
-        st,
-        "vary",
-        rect(lx + 226.0, y, 240.0, ROW),
-        l.vary,
-        &format!("{:.0} %", l.vary * 100.0),
-        false,
-        vt,
-    ) {
+    small_label(&painter, bx + 12.0, row(1), "Vary");
+    if let Some(nv) = track(ui, st, "vary", rect(cx, row(1), cw, ROW), l.vary, &format!("{:.0} %", l.vary * 100.0), false, "Vary: every trigger rolls the knobs a little and sometimes the variant. Never exactly the same twice.") {
         l.vary = nv;
     }
-    label(
-        &painter,
-        Pos2::new(lx + 486.0, y + ROW / 2.0),
-        Align2::LEFT_CENTER,
-        "",
-        "Mix",
-        21.0,
-        BLACK,
-    );
-    if let Some(nv) = track(
-        ui,
-        st,
-        "lmix",
-        rect(lx + 532.0, y, SEQ_W - 532.0 - 132.0, ROW),
-        l.mix,
-        &format!("{:.0} %", l.mix * 100.0),
-        false,
-        "Mix of this lane.",
-    ) {
-        l.mix = nv;
+    small_label(&painter, bx + 12.0, row(2), "When");
+    let cr = rect(cx, row(2), cw, ROW);
+    let ckey = ui.id().with("condpop");
+    if let Some(si) = step_i {
+        let c = l.steps[si].cond;
+        if btn(ui, st, "cond", cr, "", &format!("{}  ▾", c.label()), false, &format!("Condition of this step: {}", c.tip())).clicked() {
+            pop_toggle(st, ckey);
+        }
+        let items: Vec<(String, String)> = Cond::ALL.iter().map(|c| (c.label().to_string(), String::new())).collect();
+        let ci = Cond::ALL.iter().position(|x| *x == c);
+        if let Some(i) = popup(ui, st, ckey, cr, cw, &items, ci, true) {
+            l.steps[si].cond = Cond::ALL[i];
+        }
+        if veil(ui, st, "vtrig", rect(bx + 4.0, row(0) - 3.0, bw - 8.0, 36.0 + ROW + 6.0), "lane-wide", lane_tip) {
+            back = true;
+        }
+    } else {
+        btn(ui, st, "cond", cr, "", "", false, "");
+        veil(ui, st, "vcond", cr.expand(2.0), "per step: click a set step", "When a step fires, like on a groovebox: always, only in the fill, never in the fill, every 2nd or 4th cycle, probability. Click a set step to set it.");
     }
-    y += 38.0;
 
-    // ---- motion
-    row_label(
-        &painter,
-        st,
-        ui,
-        y,
-        "~",
-        "Motion",
-        "glitch-repeat style motion after the device: repeat, roll or stretch. Optional.",
-    );
+    // motion
+    let bx = x0 + bw + 12.0;
+    let cx = bx + 84.0;
+    let cw = bw - 94.0;
+    group(&painter, rect(bx, y, bw, bh), "~", "Motion", l.motion != Motion::Off);
+    let mw = (bw - 24.0 - 3.0 * 4.0) / 4.0;
     for (i, m) in Motion::ALL.iter().enumerate() {
-        if btn(
-            ui,
-            st,
-            ("mot", i),
-            rect(lx + i as f32 * 84.0, y, 80.0, ROW),
-            "",
-            m.name(),
-            l.motion == *m,
-            m.tip(),
-        )
-        .clicked()
-        {
+        if btn(ui, st, ("mot", i), rect(bx + 12.0 + i as f32 * (mw + 4.0), row(0), mw, ROW), "", m.name(), l.motion == *m, m.tip()).clicked() {
             l.motion = *m;
         }
     }
-    let d = stepper(ui, st, "mrate", rect(lx + 340.0, y, 100.0, ROW), MOTION_RATES[l.motion_rate as usize], "Longer loops.", "Length of the motion loops and grains. With Dice up, the length every trigger rolls around.", "Shorter loops.");
-    l.motion_rate = (i32::from(l.motion_rate) + d).clamp(0, MOTION_RATES.len() as i32 - 1) as u8;
-    let mt = match l.motion {
-        Motion::Repeat => "Amount: how fast the repeats fade.",
-        Motion::Roll => "Amount: how much the roll swells or fades.",
-        Motion::Stretch => "Amount: how fast the stretch crawls on.",
-        Motion::Off => "Amount: works once a motion is on.",
-    };
-    // dice: a little probability display of the loop lengths, drag to spread it
+    small_label(&painter, bx + 12.0, row(1), "Length");
+    let d = dragnum(ui, st, "mrate", rect(cx, row(1), 92.0, ROW), MOTION_RATES[l.motion_rate as usize], "Length of the motion loops and grains. Up = longer. With Spread up, the length every trigger rolls around.");
+    l.motion_rate = (i32::from(l.motion_rate) - d).clamp(0, MOTION_RATES.len() as i32 - 1) as u8;
     {
-        label(
-            &painter,
-            Pos2::new(lx + 450.0, y + ROW / 2.0),
-            Align2::LEFT_CENTER,
-            "⚄",
-            "",
-            26.0,
-            BLACK,
-        );
-        let dr = rect(lx + 476.0, y, 150.0, ROW);
-        let mut c = Canvas::new(*look, 75, (ROW / 2.0) as usize);
+        label(&painter, Pos2::new(cx + 100.0, row(1) + ROW / 2.0), Align2::LEFT_CENTER, "⚄", "", 26.0, BLACK);
+        let dr = rect(cx + 122.0, row(1), cw - 122.0, ROW);
+        let mut c = Canvas::new(look, (dr.width() / 2.0) as usize, (ROW / 2.0) as usize);
         let playing = vis.active[li].load(Ordering::Relaxed) && l.motion != Motion::Off;
-        let cur = if playing {
-            vis.m_rate[li].load(Ordering::Relaxed) as i32
-        } else {
-            -1
-        };
-        display::dice(
-            &mut c,
-            l.motion_rate,
-            l.motion_dice,
-            cur,
-            l.motion != Motion::Off,
-        );
+        let curr = if playing { vis.m_rate[li].load(Ordering::Relaxed) as i32 } else { -1 };
+        display::dice(&mut c, l.motion_rate, l.motion_dice, curr, l.motion != Motion::Off);
         show_canvas(ui, st, "dice", &c, dr);
         if l.motion == Motion::Off {
             dashed_rect(&painter, dr.expand(2.0), DIM);
@@ -1372,7 +1271,7 @@ fn panel(
         let resp = ui.interact(dr, ui.id().with("dicei"), Sense::click_and_drag());
         if resp.hovered() {
             st.tip = Some(format!(
-                "Dice {:.0} %: 0 = the loop length stays fixed. Turn it up and every trigger rolls a new length around {}, like a glitch repeater. Bars = probability, red = the length playing now. Drag, wheel, double click = fixed.",
+                "Spread {:.0} %: 0 = the loop length stays fixed. Turn it up and every trigger rolls a new length around {}, like a glitch repeater. Bars = probability, red = the length playing now. Drag, wheel, double click = fixed.",
                 l.motion_dice * 100.0,
                 MOTION_RATES[l.motion_rate as usize]
             ));
@@ -1393,77 +1292,59 @@ fn panel(
             l.motion_dice = 0.0;
         }
     }
-    if let Some(nv) = track(
-        ui,
-        st,
-        "mamt",
-        rect(lx + 640.0, y, SEQ_W - 640.0 - 132.0, ROW),
-        l.motion_amt,
-        &format!("{:.0} %", l.motion_amt * 100.0),
-        l.motion == Motion::Off,
-        mt,
-    ) {
+    small_label(&painter, bx + 12.0, row(2), "Amount");
+    let mt = match l.motion {
+        Motion::Repeat => "Amount: how fast the repeats fade.",
+        Motion::Roll => "Amount: how much the roll swells or fades.",
+        Motion::Stretch => "Amount: how fast the stretch crawls on.",
+        Motion::Off => "Amount: works once a motion is on.",
+    };
+    if let Some(nv) = track(ui, st, "mamt", rect(cx, row(2), cw, ROW), l.motion_amt, &format!("{:.0} %", l.motion_amt * 100.0), l.motion == Motion::Off, mt) {
         l.motion_amt = nv;
     }
-    y += 38.0;
-    // a step shows its condition instead of the lane's fill row (the panel keeps its height)
-    if step_i.is_some() {
-        return;
+    if step_i.is_some() && veil(ui, st, "vmot", rect(bx + 4.0, y + 12.0, bw - 8.0, bh - 16.0), "lane-wide", lane_tip) {
+        back = true;
     }
 
-    // ---- fill
-    row_label(&painter, st, ui, y, "▸", "Fill", "Fill: at the end of every x-th cycle the device plays a variation. With fill on, the lane is dry otherwise.");
-    if btn(ui, st, "fillon", rect(lx, y, 88.0, ROW), "", if l.fill_on { "on" } else { "off" }, l.fill_on, "Fill mode on: only fills, dry otherwise. Off: steps with the condition fill / !fill still follow the fill cycle.").clicked() {
-        l.fill_on = !l.fill_on;
-    }
+    // fill
+    let bx = x0 + 2.0 * (bw + 12.0);
+    let cx = bx + 84.0;
+    let cw = bw - 94.0;
+    let ftitle = if l.fill_on { "Fill · mode fill" } else { "Fill" };
+    group(&painter, rect(bx, y, bw, bh), "▸", ftitle, l.fill_on);
+    small_label(&painter, bx + 12.0, row(0), "Every");
     let bars = f64::from(l.len) * l.rate.beats() / 4.0;
     let ev = FILL_EVERY[l.fill_every as usize];
-    let bar_txt = format!("x{ev}");
-    let d = stepper(ui, st, "fevery", rect(lx + 96.0, y, 110.0, ROW), &bar_txt, "More often.", &format!("A fill every x cycles. One cycle of this lane = {:.2} bars, x4 at 16 steps = every 4 bars.", bars), "Less often.");
+    let d = dragnum(ui, st, "fevery", rect(cx, row(0), 74.0, ROW), &format!("x{ev}"), &format!("A fill every x cycles. One cycle of this lane = {:.2} bars, x4 at 16 steps = every 4 bars.", bars));
     l.fill_every = (i32::from(l.fill_every) + d).clamp(0, FILL_EVERY.len() as i32 - 1) as u8;
     let fl = FILL_LEN[l.fill_len as usize];
-    let d = stepper(
-        ui,
-        st,
-        "flen",
-        rect(lx + 214.0, y, 150.0, ROW),
-        &format!("last {fl}"),
-        "Shorter.",
-        "How many steps at the end are the fill.",
-        "Longer.",
-    );
+    let d = dragnum(ui, st, "flen", rect(cx + 80.0, row(0), cw - 80.0, ROW), &format!("last {fl}"), "How many steps at the end are the fill.");
     l.fill_len = (i32::from(l.fill_len) + d).clamp(0, FILL_LEN.len() as i32 - 1) as u8;
-    label(
-        &painter,
-        Pos2::new(lx + 384.0, y + ROW / 2.0),
-        Align2::LEFT_CENTER,
-        "",
-        "Wild",
-        21.0,
-        BLACK,
-    );
+    small_label(&painter, bx + 12.0, row(1), "Wild");
+    if let Some(nv) = track(ui, st, "famt", rect(cx, row(1), cw, ROW), l.fill_amt, &format!("{:.0} %", l.fill_amt * 100.0), false, "Wild: how far the fill leaves the pattern. Rises towards the end: shorter loops, more damage, other variants.") {
+        l.fill_amt = nv;
+    }
     {
-        let fr = rect(lx + 560.0, y, x0 + SEQ_W - lx - 560.0, ROW);
-        let mut c = Canvas::new(*look, (fr.width() / 2.0) as usize, (ROW / 2.0) as usize);
-        let cyc = if l.on {
-            i64::from(vis.cycles[li].load(Ordering::Relaxed))
-        } else {
-            -1
-        };
+        let fr = rect(bx + 12.0, row(2), bw - 24.0, ROW);
+        let mut c = Canvas::new(look, (fr.width() / 2.0) as usize, (ROW / 2.0) as usize);
+        let cyc = if l.on { i64::from(vis.cycles[li].load(Ordering::Relaxed)) } else { -1 };
         display::fill(&mut c, l, cyc, vis.steps[li].load(Ordering::Relaxed));
         show_canvas(ui, st, "filltl", &c, fr);
         frame_rect(&painter, fr.expand(1.0), BLACK);
-        if ui
-            .interact(fr, ui.id().with("filltlh"), Sense::hover())
-            .hovered()
-        {
-            st.tip = Some("Fill timeline: every block is one lane cycle, red = the fill at its end. With fill on, the hollow blocks stay dry.".into());
+        if ui.interact(fr, ui.id().with("filltlh"), Sense::hover()).hovered() {
+            st.tip = Some(if l.fill_on {
+                "Fill timeline: every block is one lane cycle, red = the fill at its end. In mode fill the hollow blocks stay dry.".into()
+            } else {
+                "Fill timeline: every block is one lane cycle, red = the fill at its end. Plays in mode fill, and steps with the condition fill / !fill follow it in every mode.".into()
+            });
         }
     }
-    if let Some(nv) = track(ui, st, "famt", rect(lx + 436.0, y, 112.0, ROW), l.fill_amt, &format!("{:.0} %", l.fill_amt * 100.0), false, "Wild: how far the fill leaves the pattern. Rises towards the end: shorter loops, more damage, other variants.") {
-        l.fill_amt = nv;
+    if step_i.is_some() && veil(ui, st, "vfill", rect(bx + 4.0, y + 12.0, bw - 8.0, bh - 16.0), "lane-wide", lane_tip) {
+        back = true;
     }
-    let _ = y;
+    if back {
+        st.step = None;
+    }
 }
 
 /// Upload a canvas as a texture (nearest neighbour, integer scale) and draw it into `r`.
@@ -1638,27 +1519,6 @@ fn preset_bar(
     {
         pick_name = Some("Init".into());
     }
-    let byp = params.bypass.value();
-    if btn(
-        ui,
-        st,
-        "bypass",
-        rect(928.0, y, 96.0, ROW),
-        "⊙",
-        "bypass",
-        byp,
-        "Bypass: passes the audio through.",
-    )
-    .clicked()
-    {
-        setter.begin_set_parameter(&params.bypass);
-        setter.set_parameter(&params.bypass, !byp);
-        setter.end_set_parameter(&params.bypass);
-    }
-
-    if !st.menu {
-        st.block = None;
-    }
     if st.menu {
         // all presets at once, one column per category; an egui Area so nothing below gets the clicks
         let mut cols: Vec<(String, Vec<String>)> = CATEGORIES
@@ -1683,7 +1543,7 @@ fn preset_bar(
         let click = ui.input(|inp| inp.pointer.primary_clicked());
         let hover = ui.input(|inp| inp.pointer.hover_pos());
         let mut inside = false;
-        st.block = Some(mr.expand(8.0));
+        st.block_next = Some(mr.expand(8.0));
         egui::Area::new(egui::Id::new("presetmenu"))
             .order(egui::Order::Foreground)
             .fixed_pos(mr.min)
